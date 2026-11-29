@@ -204,40 +204,81 @@ const tryRead = async ($: EngineInterface, path: string): Promise<string | undef
   }
 };
 
-/** A path as given, or against the project root when it is relative. */
+/** Whether the engine runs on Windows; unknown is not. */
+const isWindows = async ($: EngineInterface): Promise<boolean> => {
+  try {
+    return (await $.session.info()).platform === "windows";
+  } catch {
+    return false;
+  }
+};
+
+/** A path as given, or against the project root when it is relative; on Windows `/c/...` (Git Bash) becomes `C:/...`. */
 const absolute = async ($: EngineInterface, path: string): Promise<string> => {
+  const msys = /^[\\/]([A-Za-z])(?=[\\/]|$)/.exec(path);
+  if (msys?.[1] && (await isWindows($))) return `${msys[1].toUpperCase()}:${path.slice(2) || "/"}`;
   if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(path)) return path;
   const root = (await $.session.root()).replace(/[\\/]+$/, "");
   return `${root}/${path.replace(/^\.\//, "")}`;
+};
+
+/** The tools whose path argument is a whole path, spaces and all. */
+const FILE_TOOLS: ReadonlySet<string> = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+/** A ledger file, matched on a whole path. */
+const LEDGER_FILE = /(?:^|\/)\.superpowers\/sdd\/[^/]+\/progress\.md$/;
+
+/** The path a file tool writes, with `/` for any slash; undefined for other tools. */
+export const filePathOf = (input: Record<string, unknown>): string | undefined => {
+  if (typeof input.tool !== "string" || !FILE_TOOLS.has(input.tool)) return undefined;
+  const path = input.file_path ?? input.notebook_path;
+  return typeof path === "string" ? path.replace(/\\+/g, "/") : undefined;
 };
 
 /** Whether two paths name one file however they are spelled. */
 const samePath = (a: string, b: string) => normRoot(a) === normRoot(b);
 
 /** Records the plan workspace a call names, absolute; once the run has its ledger, the workspace is fixed. */
-export const noteWorkspace = async ($: EngineInterface, st: State, text: string): Promise<void> => {
+export const noteWorkspace = async (
+  $: EngineInterface,
+  st: State,
+  text: string,
+  input: Record<string, unknown> = {},
+): Promise<void> => {
   const run = st.run;
-  const named = run && run.ledger === undefined ? workspaceIn(text) : undefined;
+  const path = filePathOf(input);
+  const named = run && run.ledger === undefined ? workspaceIn(path === undefined ? text : `"${path}"`) : undefined;
   if (!run || !named) return;
   run.workspace = await absolute($, named);
 };
 
 /** The ledger a call wrote: the path it names, else the one in the plan workspace seen, else none. */
-export const findLedger = async ($: EngineInterface, st: State, text: string): Promise<string | undefined> => {
-  const named = ledgerPathIn(text);
+export const findLedger = async (
+  $: EngineInterface,
+  st: State,
+  text: string,
+  input: Record<string, unknown> = {},
+): Promise<string | undefined> => {
+  const path = filePathOf(input);
+  const named = path !== undefined && LEDGER_FILE.test(path) ? path : ledgerPathIn(text);
   if (named) return absolute($, named);
   const ws = st.run?.workspace;
   return ws === undefined ? undefined : `${ws}/progress.md`;
 };
 
 /** Reads a call's text for completed tasks the ledger confirms; arms the clear when the context is large and returns the note. */
-export const onLedgerCall = async ($: EngineInterface, st: State, text: string): Promise<string | undefined> => {
+export const onLedgerCall = async (
+  $: EngineInterface,
+  st: State,
+  text: string,
+  input: Record<string, unknown> = {},
+): Promise<string | undefined> => {
   const run = st.run;
   if (!run) return undefined;
-  await noteWorkspace($, st, text);
+  await noteWorkspace($, st, text, input);
   const found = completedIn(text).filter((n) => !run.done.has(n));
   if (!found.length) return undefined;
-  const ledgerPath = await findLedger($, st, text);
+  const ledgerPath = await findLedger($, st, text, input);
   if (!ledgerPath) return undefined;
   // another plan's ledger: the run keeps its own
   if (run.ledger !== undefined && !samePath(ledgerPath, run.ledger)) return undefined;
@@ -371,7 +412,7 @@ export const register: Register = (on) => {
     if (!st.run || result.deny !== undefined || !st.isInteractive) return result;
     try {
       if (!(await resolveEnabled($)).isEnabled) return result;
-      const note = await onLedgerCall($, st, callText(e, result));
+      const note = await onLedgerCall($, st, callText(e, result), e);
       return note ? { ...result, context: [...(result.context ?? []), note] } : result;
     } catch {
       return result;
@@ -412,7 +453,8 @@ export const register: Register = (on) => {
         st.armed = undefined;
       }
     }
-    if (st.armed?.isReady) void enqueue(st, () => flushClear($, st));
+    // a throw leaves the clear armed for the next turn end, not an unhandled rejection
+    if (st.armed?.isReady) enqueue(st, () => flushClear($, st)).catch(() => {});
     return result;
   });
 

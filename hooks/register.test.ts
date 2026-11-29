@@ -31,6 +31,10 @@ type World = {
   agents?: AgentInfo[];
   /** `$.session.usage()` throws. */
   usage?: "throw";
+  /** What `$.session.info()` gives as the platform; linux by default. */
+  platform?: "windows" | "linux";
+  /** `$.session.id()` throws. */
+  id?: "throw";
 };
 
 /** The engine beneath the plugin: files in memory, recorded calls. */
@@ -43,7 +47,11 @@ const world = (on: On, opts: World = {}) => {
   const toasts: string[] = [];
 
   on("session.root", () => ({ value: ROOT }));
-  on("session.id", () => ({ value: SID }));
+  on("session.id", () => {
+    if (opts.id === "throw") throw new Error("no session");
+    return { value: SID };
+  });
+  on("session.info", () => ({ value: { transcriptPath: "", platform: opts.platform ?? "linux" } }) as never);
   on("fs.exists", (_, e) => {
     const p = norm(e.path);
     return { value: files.has(p) || [...files.keys()].some((f) => f.startsWith(`${p}/`)) };
@@ -390,6 +398,37 @@ test("the same task line twice arms once", async ($, on) => {
   expect(r.context).toBeUndefined();
 });
 
+test("an Edit of a ledger path with spaces is read from its file_path", async ($, on) => {
+  const w = planWorld(on);
+  w.files.set("/Users/John Doe/repo/.superpowers/sdd/p/progress.md", HEAD + "Task 1: complete (x)\n");
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await $.tool.call({
+    tool: "Edit",
+    file_path: "C:/Users/John Doe/repo/.superpowers/sdd/p/progress.md",
+    old_string: HEAD,
+    new_string: HEAD + "Task 1: complete (x)\n",
+  } as never);
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+});
+
+test("on Windows an MSYS ledger path is read as a drive path", async ($, on) => {
+  const w = planWorld(on, { platform: "windows" });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, 'echo "Task 1: complete (x)" >> /c/repo/.superpowers/sdd/p/progress.md');
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+  expect(await slash($, "status")).toContain("last task 1.");
+});
+
+test("elsewhere a path like /c/... is left as it is", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, 'echo "Task 1: complete (x)" >> /c/repo/.superpowers/sdd/p/progress.md');
+  expect(r.context).toBeUndefined();
+});
+
 const OTHER = "/repo/.superpowers/sdd/q/progress.md";
 const OTHER_HEAD = "# SDD ledger \u2014 plan: /repo/docs/q.md\n";
 
@@ -720,6 +759,18 @@ test("a session end drops the run and the clear", async ($, on) => {
   expect(w.submits).toEqual([]);
   await $.turn.start({ text: "go", turnId: "t2" });
   expect((await bash($, w, append(1))).context).toBeUndefined();
+});
+
+test("a throw in the detached clear is caught", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = {};
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  opts.id = "throw";
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
 });
 
 test("a removed ledger ends the plan run", async ($, on) => {
