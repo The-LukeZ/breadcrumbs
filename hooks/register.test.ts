@@ -38,6 +38,9 @@ const USAGE = {
   cache_read_input_tokens: 0,
 };
 
+/** What the next scripted model step answers. */
+const step: { answer: string; tools: { id: string; name: string; input: unknown }[] } = { answer: "", tools: [] };
+
 type World = {
   fork?: string | { isAnswered: false; reason: string };
   store?: Record<string, unknown>;
@@ -148,6 +151,19 @@ const world = (on: On, opts: World = {}) => {
   });
   // every other tool answers plainly, beneath the plugin's tool.call hooks
   on("tool.call", () => ({ result: "ok" }) as never);
+  // the model's response to each step, as the test scripted it
+  on("turn.step", async function* (_, e) {
+    yield { kind: "text", index: 0, text: step.answer } as never;
+    for (const [i, t] of step.tools.entries()) yield { kind: "tool", index: i + 1, id: t.id, name: t.name } as never;
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: step.answer,
+      toolUses: step.tools,
+      stopReason: "tool_use",
+      usage: USAGE,
+    } as never;
+  });
   // the engine's own pool, beneath the plugin's tool.list hook
   on("tool.list", () => ({ value: [] }));
   // the plugin's own continuations; a test's prompts pass through as typed
@@ -719,31 +735,74 @@ const work = async ($: Engine, n: number, agentId?: string) => {
 const reminded = (c: (readonly string[] | undefined)[]) =>
   c.flatMap((x, i) => ((x ?? []).some((t) => t.includes("call Checkpoint")) ? [i + 1] : []));
 
-test("every 15th tool call since the last checkpoint carries a reminder", async ($, on) => {
+test("every 8th tool call since the last checkpoint carries a reminder", async ($, on) => {
   world(on);
 
   await $.turn.start({ text: "go", turnId: "t1" });
-  expect(reminded(await work($, 31))).toEqual([15, 30]);
+  expect(reminded(await work($, 17))).toEqual([8, 16]);
+});
+
+/** Runs one model step that answers `answer` and asks for `tools`. */
+const modelStep = async ($: Engine, answer: string, tools: string[] = ["Bash"], agentId?: string) => {
+  step.answer = answer;
+  step.tools = tools.map((name, i) => ({ id: `u${i}`, name, input: {} }));
+  const s = $.turn.step({
+    turnId: "t1",
+    index: 0,
+    model: "sonnet",
+    messageCount: 1,
+    ...(agentId ? { agentId } : {}),
+  } as never) as unknown as AsyncGenerator<unknown>;
+  for await (const _ of s);
+};
+
+test("a step that says something is done and keeps working gets a reminder on its next tool result", async ($, on) => {
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await modelStep($, "Scaffolding done (deps, config, logger). Next: DB layer and migrations.");
+  expect(reminded(await work($, 3))).toEqual([1]);
+});
+
+test("the done reminder restarts the count", async ($, on) => {
+  world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await work($, 5);
+  await modelStep($, "Core compiles, continuing with transcripts.");
+  expect(reminded(await work($, 9))).toEqual([1, 9]);
+});
+
+test("no done reminder for plain steps, a step that checkpoints, a final answer, or a subagent", async ($, on) => {
+  world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await modelStep($, "Let me read the config module.");
+  await modelStep($, "Scaffolding done.", ["Checkpoint"]);
+  await modelStep($, "All done.", []);
+  await modelStep($, "Search done.", ["Read"], "agent-1");
+  expect(reminded(await work($, 3))).toEqual([]);
 });
 
 test("a checkpoint starts the count again", async ($, on) => {
   world(on);
 
   await $.turn.start({ text: "go", turnId: "t1" });
-  await work($, 10);
+  await work($, 6);
   await checkpoint($, PART);
-  expect(reminded(await work($, 15))).toEqual([15]);
+  expect(reminded(await work($, 8))).toEqual([8]);
 });
 
 test("no reminder for subagents, while off, or in a -p run", async ($, on) => {
   world(on);
 
-  expect(reminded(await work($, 15, "agent-1"))).toEqual([]);
+  expect(reminded(await work($, 8, "agent-1"))).toEqual([]);
   await slash($, "off");
-  expect(reminded(await work($, 15))).toEqual([]);
+  expect(reminded(await work($, 8))).toEqual([]);
   await slash($, "on");
   await $.session.start({ cwd: ROOT, surface: null, isInteractive: false });
-  expect(reminded(await work($, 15))).toEqual([]);
+  await modelStep($, "Scaffolding done.");
+  expect(reminded(await work($, 8))).toEqual([]);
 });
 
 // ---- subagents

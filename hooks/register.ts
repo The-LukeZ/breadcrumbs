@@ -33,9 +33,19 @@ export const continuationPrompt = (next: string) =>
   `Continue with the next part: ${next}\nThe original request and the progress log above are your history. Call Checkpoint when this part is done, with status "done" once the whole original request is finished.`;
 
 /** Main-thread tool calls between reminders to checkpoint. */
-const REMIND_EVERY = 15;
+const REMIND_EVERY = 8;
 /** Added after a tool result: the description alone is read once and then ignored on long turns. */
-export const REMINDER = `breadcrumbs: ${REMIND_EVERY} tool calls since the last checkpoint. If you have just finished a self-contained part of the original request, call Checkpoint now and end your turn. If you are in the middle of a part, carry on and ignore this.`;
+export const REMINDER = `breadcrumbs: ${REMIND_EVERY} tool calls since the last checkpoint. Is a self-contained part of the original request finished (it builds, its tests pass, or you are about to start on the next area)? Then call Checkpoint now and end your turn. Only if you are in the middle of a part, carry on.`;
+/** Added to the next tool result after the model wrote that something is done and kept working. */
+export const DONE_REMINDER =
+  "breadcrumbs: you just wrote that something is done while moving on. If that finished a part of the original request, call Checkpoint now (status part, next: what you named) and end your turn instead of starting the next part.";
+/** Words a model uses when it closes a piece of work and moves on. */
+const DONE_WORDS =
+  /\b(done|finished|complete[ds]?|compiles|builds|passing|pass(es)?|works|ready|implemented|in place)\b|\bnext:|\bmoving on\b|\bcontinu(e|ing) with\b|\bnow (on to|for)\b/i;
+
+/** True when a step's text closes a piece of work while its tool calls carry on. */
+export const saysDone = (answer: string, tools: readonly string[]) =>
+  tools.length > 0 && !tools.includes(CHECKPOINT) && DONE_WORDS.test(answer);
 
 /** The tool the model calls at the end of each self-contained part of a request. */
 export const CHECKPOINT = "Checkpoint";
@@ -338,6 +348,8 @@ type State = {
   requests: string[];
   /** Main-thread tool calls since the last Checkpoint call, for the reminder. */
   callsSinceCheckpoint: number;
+  /** The last main step said something is done; its next tool result carries DONE_REMINDER. */
+  saidDone: boolean;
   /** A main turn the person typed into: a checkpoint from it neither clears nor continues. */
   spokenTurn?: string;
 };
@@ -633,6 +645,7 @@ export const register: Register = (on) => {
     continuations: 0,
     requests: [],
     callsSinceCheckpoint: 0,
+    saidDone: false,
   };
 
   on("session.start", async ($, e, next) => {
@@ -667,6 +680,7 @@ export const register: Register = (on) => {
     if (why !== undefined) return { deny: why };
     const input = e;
     st.callsSinceCheckpoint = 0;
+    st.saidDone = false;
     const gen = st.generation;
     const sessionId = await $.session.id();
     // the last call of a turn decides what follows it
@@ -696,9 +710,28 @@ export const register: Register = (on) => {
   on("tool.call", async ($, e, next) => {
     const result = await next(e);
     if (e.agentId !== undefined || (e.tool as string) === CHECKPOINT) return result;
-    if (++st.callsSinceCheckpoint % REMIND_EVERY !== 0 || "deny" in result) return result;
+    const reminder = st.saidDone
+      ? DONE_REMINDER
+      : ++st.callsSinceCheckpoint % REMIND_EVERY === 0
+        ? REMINDER
+        : undefined;
+    if (reminder === undefined || "deny" in result) return result;
+    st.saidDone = false;
+    st.callsSinceCheckpoint = 0;
     if ((await notOffered($, st)) !== undefined) return result;
-    return { ...result, context: [...(result.context ?? []), REMINDER] };
+    return { ...result, context: [...(result.context ?? []), reminder] };
+  });
+
+  // Reads the response as it streams past, unchanged; returning nothing keeps the engine's result.
+  on("turn.step", async function* (_, e, next) {
+    let text = "";
+    const tools: string[] = [];
+    for await (const chunk of next(e)) {
+      if (chunk.kind === "text") text += chunk.text;
+      else if (chunk.kind === "tool") tools.push(chunk.name);
+      yield chunk;
+    }
+    if (e.agentId === undefined && saysDone(text, tools)) st.saidDone = true;
   });
 
   on("prompt.submit", async (_, e, next) => {
@@ -765,6 +798,7 @@ export const register: Register = (on) => {
     st.requests = [];
     st.continuations = 0;
     st.callsSinceCheckpoint = 0;
+    st.saidDone = false;
     try {
       // fs writes only, then at most one process: this fits the hook's short budget
       await mergeAgents($, e.sessionId, true);

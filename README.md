@@ -12,7 +12,12 @@ The mod writes a `.gitignore` containing `*` into `.claude/breadcrumbs/`, so the
 
 One big prompt ("read PLAN.md and implement it") runs as one long turn, and breadcrumbs only acts when a turn ends. So breadcrumbs gives the model a `Checkpoint` tool. The model calls it when it has finished a self-contained part of your request (a feature, a module, a fix with its tests) and is about to start the next one, or when the whole request is done. What a part is, the model judges from the work itself; you need no special prompt or plan format.
 
-Models tend to forget a tool's description deep into a long turn, so every 15th tool call on the main thread since the last checkpoint carries a short reminder after its result: call `Checkpoint` if a part was just finished, otherwise carry on. Short requests never reach 15 calls and never see it.
+Models tend to forget a tool's description deep into a long turn, so breadcrumbs reminds it in two ways, both attached after a tool result on the main thread:
+
+- every 8th tool call since the last checkpoint: call `Checkpoint` if a part is finished, otherwise carry on;
+- right after the model writes that something is done ("done", "compiles", "tests pass", "next:", ...) and keeps calling tools: call `Checkpoint` now instead of starting the next part.
+
+Short requests rarely see either.
 
 A checkpoint call carries the entry: a title, a summary, `part` or `done`, and for `part` what comes next. breadcrumbs appends it to `PROGRESS.md` straight away, with no fork call. The model then ends its turn, and breadcrumbs:
 
