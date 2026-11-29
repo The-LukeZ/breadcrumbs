@@ -112,6 +112,8 @@ type State = {
   turnId?: string;
   /** Whether a main-thread turn is running now. */
   isRunning: boolean;
+  /** Main-thread tool calls in the running or last main-thread turn. */
+  turnCalls: number;
   /** Continuations submitted since the person's last own prompt. */
   continuations: number;
   /** The plan run: its skill, and what was seen of its ledger. A new skill call replaces it. */
@@ -209,10 +211,13 @@ const absolute = async ($: EngineInterface, path: string): Promise<string> => {
   return `${root}/${path.replace(/^\.\//, "")}`;
 };
 
-/** Records the plan workspace a call names, absolute. */
+/** Whether two paths name one file however they are spelled. */
+const samePath = (a: string, b: string) => normRoot(a) === normRoot(b);
+
+/** Records the plan workspace a call names, absolute; once the run has its ledger, the workspace is fixed. */
 export const noteWorkspace = async ($: EngineInterface, st: State, text: string): Promise<void> => {
   const run = st.run;
-  const named = run && workspaceIn(text);
+  const named = run && run.ledger === undefined ? workspaceIn(text) : undefined;
   if (!run || !named) return;
   run.workspace = await absolute($, named);
 };
@@ -234,12 +239,17 @@ export const onLedgerCall = async ($: EngineInterface, st: State, text: string):
   if (!found.length) return undefined;
   const ledgerPath = await findLedger($, st, text);
   if (!ledgerPath) return undefined;
+  // another plan's ledger: the run keeps its own
+  if (run.ledger !== undefined && !samePath(ledgerPath, run.ledger)) return undefined;
   const ledger = await tryRead($, ledgerPath);
   if (ledger === undefined) return undefined;
-  const confirmed = found.filter((n) => ledgerHas(ledger, n));
-  if (!confirmed.length) return undefined;
   const named = ledgerPlan(ledger);
   const plan = named === undefined ? run.plan : await absolute($, named);
+  if (run.ledger !== undefined && plan !== undefined && run.plan !== undefined && !samePath(plan, run.plan)) {
+    return undefined;
+  }
+  const confirmed = found.filter((n) => ledgerHas(ledger, n));
+  if (!confirmed.length) return undefined;
   const planText = plan === undefined ? undefined : await tryRead($, plan);
   const tokens = (await $.session.usage()).context.tokens ?? 0;
   for (const n of confirmed) run.done.add(n);
@@ -319,6 +329,7 @@ export const register: Register = (on) => {
     queue: Promise.resolve(),
     isInteractive: true,
     isRunning: false,
+    turnCalls: 0,
     continuations: 0,
   };
 
@@ -350,6 +361,7 @@ export const register: Register = (on) => {
 
   on("tool.call", async ($, e, next) => {
     if (e.agentId !== undefined) return next(e);
+    st.turnCalls++;
     const a = st.armed;
     if (a && !a.isReady && !a.isCancelled && a.turnId === st.turnId) {
       return { deny: endTurnNote(a.task, a.tokens) };
@@ -370,6 +382,7 @@ export const register: Register = (on) => {
     if (e.agentId === undefined) {
       st.turnId = e.turnId;
       st.isRunning = true;
+      st.turnCalls = 0;
     }
     return next(e);
   });
@@ -382,7 +395,8 @@ export const register: Register = (on) => {
     if (a && !a.isReady && a.turnId === e.turnId) {
       if (e.reason === "answer" && !a.isCancelled) a.isReady = true;
       else st.armed = undefined;
-    } else if (a?.isReady && e.reason === "aborted") {
+    } else if (a?.isReady && (e.reason === "aborted" || st.turnCalls > 0)) {
+      // Esc, or a later turn did work: a clear now could land in the middle of a task
       st.armed = undefined;
     }
     // the skill deletes its workspace after the final review: the plan run is over

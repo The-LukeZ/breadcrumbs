@@ -390,6 +390,49 @@ test("the same task line twice arms once", async ($, on) => {
   expect(r.context).toBeUndefined();
 });
 
+const OTHER = "/repo/.superpowers/sdd/q/progress.md";
+const OTHER_HEAD = "# SDD ledger \u2014 plan: /repo/docs/q.md\n";
+
+test("another plan's ledger named after the run's own is ignored", async ($, on) => {
+  const opts: World = { tokens: THRESHOLD - 1 };
+  const w = planWorld(on, opts);
+  w.files.set(OTHER, OTHER_HEAD + "Task 2: complete (z)\n");
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  opts.tokens = 150_000;
+  const r = await bash($, w, `cat ${OTHER}`, "Task 2: complete (z)");
+  expect(r.context).toBeUndefined();
+  expect(await slash($, "status")).toContain(`plan ${PLAN}, last task 1.`);
+});
+
+test("a ledger whose plan differs from the run's is ignored", async ($, on) => {
+  const opts: World = { tokens: THRESHOLD - 1 };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  w.files.set(LEDGER, OTHER_HEAD + "Task 1: complete (x)\nTask 2: complete (z)\n");
+  opts.tokens = 150_000;
+  expect((await bash($, w, append(2))).context).toBeUndefined();
+  expect(await slash($, "status")).toContain(`plan ${PLAN}, last task 1.`);
+});
+
+test("another plan's workspace named after the run's ledger is ignored", async ($, on) => {
+  const opts: World = { tokens: THRESHOLD - 1 };
+  const w = planWorld(on, opts, "Task 1: complete (x)\nTask 2: complete (y)\n");
+  w.files.set(OTHER, OTHER_HEAD + "Task 2: complete (z)\n");
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, SETUP, "C:/repo/.superpowers/sdd/p");
+  await bash($, w, TASK_DONE, "ledger: Task 1: complete (...)");
+  await bash($, w, "ls", "C:/repo/.superpowers/sdd/q");
+  opts.tokens = 150_000;
+  const r = await bash($, w, TASK_DONE.replace(" 1 ", " 2 "), "ledger: Task 2: complete (...)");
+  expect(r.context).toEqual([endTurnNote(2, 150_000)]);
+  expect(await slash($, "status")).toContain(`plan ${PLAN}, last task 2.`);
+});
+
 test("off, -p and subagents arm nothing", async ($, on) => {
   const off = planWorld(on, { store: { "enabled:global": false } });
   await plan($, SDD);
@@ -520,6 +563,40 @@ test("a turn end with a live subagent waits; the next one without clears once", 
   await $.turn.start({ text: "more", turnId: "t3" });
   await $.turn.complete(done("t3"));
   await clock.advance(20);
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toHaveLength(1);
+});
+
+test("a held clear is dropped when a later turn made a main tool call", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = { agents: [agent("running")] };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  await $.turn.start({ text: "result", turnId: "t2" });
+  await $.tool.call({ tool: "Read", file_path: "a.ts" } as never);
+  opts.agents = [agent("completed")];
+  await $.turn.complete(done("t2"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("a held clear lands after a later turn with no tool calls", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = { agents: [agent("running")] };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  await $.turn.start({ text: "result", turnId: "t2" });
+  await $.tool.call({ tool: "Read", file_path: "a.ts", agentId: "a1" } as never);
+  opts.agents = [agent("completed")];
+  await $.turn.complete(done("t2"));
+  await until(clock, () => w.submits.length === 1);
   expect(w.compactions).toHaveLength(1);
   expect(w.submits).toHaveLength(1);
 });
