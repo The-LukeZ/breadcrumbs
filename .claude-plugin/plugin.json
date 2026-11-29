@@ -1,0 +1,7 @@
+{
+  "name": "breadcrumbs",
+  "version": "0.1.0",
+  "description": "Logs a progress entry to .claude/breadcrumbs/PROGRESS.md after each turn and clears the context down to that log when a task is done.",
+  "author": { "name": "The-LukeZ" },
+  "license": "MIT"
+}

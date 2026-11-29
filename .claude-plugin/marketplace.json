@@ -1,0 +1,8 @@
+{
+  "name": "breadcrumbs",
+  "description": "Progress log and context clearing for Claude Code.",
+  "owner": { "name": "The-LukeZ" },
+  "plugins": [
+    { "name": "breadcrumbs", "description": "Progress log and context clearing for Claude Code.", "source": "./" }
+  ]
+}
