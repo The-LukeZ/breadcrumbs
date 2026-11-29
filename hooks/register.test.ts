@@ -206,6 +206,19 @@ test("a long log is handed over with older entries as titles only", async () => 
   expect(clearInstructions(`${OWN}\n${entries}`)).toContain(`(${log.length} characters)`);
 });
 
+test("a clear pins the original request above the log, untrimmed", async () => {
+  const entries = Array.from({ length: 12 }, (_, i) => `## entry ${i}\n\n- body ${i}`).join("\n\n");
+  const log = `${OWN}\n${entries}\n`;
+  const pinned = clearInstructions(log, "Read PLAN.md and implement it");
+  const block = "<original-request>\nRead PLAN.md and implement it\n</original-request>";
+  expect(pinned).toContain(block);
+  expect(pinned.indexOf(block)).toBeLessThan(pinned.indexOf("<progress-log>"));
+  expect(pinned).toContain("original request");
+  expect(pinned).toContain("verbatim");
+  expect(clearInstructions(log)).not.toContain("<original-request>");
+  expect(clearInstructions(log, "  ")).not.toContain("<original-request>");
+});
+
 test("project roots are keyed one way however they are spelled", async () => {
   expect(normRoot("C:\\Repo\\")).toBe("c:/repo");
   expect(normRoot("/home/me/Repo/")).toBe("/home/me/Repo");

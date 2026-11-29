@@ -71,15 +71,23 @@ export const trimLog = (log: string, keep = KEEP_ENTRIES) => {
 };
 
 /**
- * What core's summarizer is told when a task is done. A plugin's own hooks never
- * see the ops it calls, so breadcrumbs cannot answer its own $.session.compact;
- * it hands core the log as the summary to write instead.
+ * What core's summarizer is told when a task or a part of one is done. A plugin's
+ * own hooks never see the ops it calls, so breadcrumbs cannot answer its own
+ * $.session.compact; it hands core the log as the summary to write instead.
+ * A non-blank `request` (the person's own last prompt) is pinned above the log,
+ * whole: the next part is judged against it, not against a paraphrase.
  */
-export const clearInstructions = (progress: string) => {
+export const clearInstructions = (progress: string, request?: string) => {
   const log = trimLog(progress);
-  return `The task is finished, and the conversation is being cleared. Do not summarize the conversation. Your summary must be the progress log below (${log.length} characters), reproduced verbatim and in full, followed by one line: "Context cleared by breadcrumbs after a finished task; the log above is the session history (${DIR}/${FILE})." Add nothing else.
+  const notice = `Context cleared by breadcrumbs after a finished part of the work; the log above is the session history (${DIR}/${FILE}).`;
+  const hasRequest = request !== undefined && request.trim() !== "";
+  const what = hasRequest
+    ? `the original request block below, then the progress log below (${log.length} characters), both reproduced verbatim and in full`
+    : `the progress log below (${log.length} characters), reproduced verbatim and in full`;
+  const pinned = hasRequest ? `<original-request>\n${request}\n</original-request>\n\n` : "";
+  return `The work so far is logged, and the conversation is being cleared. Do not summarize the conversation. Your summary must be ${what}, followed by one line: "${notice}" Add nothing else.
 
-<progress-log>
+${pinned}<progress-log>
 ${log}
 </progress-log>`;
 };
