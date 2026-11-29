@@ -1,7 +1,9 @@
-import type { Register, EngineInterface } from "claude-code";
+import type { Register, EngineInterface, SessionMessage, AgentInfo } from "claude-code";
 
 const DIR = ".claude/breadcrumbs";
 const FILE = "PROGRESS.md";
+/** Subfolder of DIR where each subagent keeps its own log until it is merged. */
+const AGENTS = "agents";
 
 const FORK_PROMPT = `You are writing a progress log entry for the conversation above. You have no tools. Answer straight away, without thinking it over.
 
@@ -55,7 +57,15 @@ ${progress}
 
 const paths = async ($: EngineInterface) => {
   const dir = `${await $.session.root()}/${DIR}`;
-  return { dir, file: `${dir}/${FILE}`, ignore: `${dir}/.gitignore` };
+  return { dir, file: `${dir}/${FILE}`, ignore: `${dir}/.gitignore`, agents: `${dir}/${AGENTS}` };
+};
+
+/** Deletes `name` in `dir`; where the shell cannot, empties it, and empty logs count as absent. */
+const removeFile = async ($: EngineInterface, dir: string, name: string) => {
+  const { platform } = await $.session.info();
+  const argv = platform === "windows" ? ["cmd", "/d", "/c", "del", "/q", name] : ["rm", "-f", name];
+  const { exitCode } = await $.process.run(argv, { cwd: dir, timeoutMs: 1000 });
+  if (exitCode !== 0) await $.fs.write(`${dir}/${name}`, "");
 };
 
 const readProgress = async ($: EngineInterface): Promise<string> => {
@@ -94,9 +104,117 @@ const appendEntry = async ($: EngineInterface, title: string, body: string, isDo
   await $.fs.write(file, prev.trimEnd() + "\n" + entry);
 };
 
+const FILE_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+const MAX_COMMANDS = 8;
+const MAX_REPORT = 600;
+
+/** One line of at most `max` characters, whitespace collapsed. */
+const oneLine = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+};
+
+/**
+ * Builds a subagent's log entry from its own transcript and final report, with
+ * no model call: the files it changed, the commands it ran, the report's start.
+ */
+export const agentEntry = (
+  agent: Pick<AgentInfo, "type" | "description">,
+  messages: readonly SessionMessage[],
+  answer: string,
+  isResumed = false,
+) => {
+  const files = new Set<string>();
+  const commands = new Set<string>();
+  for (const use of messages.flatMap((m) => m.toolUses)) {
+    const path = use.input.file_path ?? use.input.notebook_path;
+    if (FILE_TOOLS.has(use.tool) && typeof path === "string") files.add(path);
+    if (SHELL_TOOLS.has(use.tool) && typeof use.input.command === "string")
+      commands.add(oneLine(use.input.command, 120));
+  }
+  const ran = [...commands];
+  const lines = [
+    files.size > 0 ? `- changed: ${[...files].join(", ")}` : "",
+    ran.length > 0
+      ? `- ran: ${ran
+          .slice(0, MAX_COMMANDS)
+          .map((c) => `\`${c}\``)
+          .join("; ")}${ran.length > MAX_COMMANDS ? ` (+${ran.length - MAX_COMMANDS} more)` : ""}`
+      : "",
+    answer.trim() !== "" ? `- report: ${oneLine(answer, MAX_REPORT)}` : "",
+  ].filter(Boolean);
+  const title = `subagent ${agent.type}${isResumed ? " (resumed)" : ""}: ${agent.description || "(no description)"}`;
+  return `\n## ${human()} · ${title}\n\n${lines.join("\n") || "- (no details)"}\n`;
+};
+
+/** A subagent's log file name: its id, made safe for every file system. */
+const agentFile = (agentId: string) => `${agentId.replace(/[^\w.-]/g, "_")}.md`;
+
+/** Appends a finished subagent turn to that agent's own log, `agents/<id>.md`. */
+/** Per agent, the uuid of the newest transcript row already logged. Lives as long as the hooks module. */
+const lastSeen = new Map<string, string>();
+
+const recordAgent = async ($: EngineInterface, agentId: string, answer: string) => {
+  try {
+    // workflow agents and the engine's own forks carry ids no list names: skip them
+    const agent = (await $.agent.list()).find((a) => a.id === agentId);
+    if (agent === undefined) return;
+    // A resumed agent (SendMessage to it, or a respawn by id) keeps its id and
+    // transcript: read only the rows after the last turn logged, so earlier
+    // runs' files and commands are not listed again.
+    const seen = lastSeen.get(agentId);
+    let found = await $.session.messages(seen === undefined ? { agentId, last: 4096 } : { agentId, after: seen });
+    // the anchor row is gone (the agent compacted): fall back to the newest rows
+    if ("deny" in found && seen !== undefined) found = await $.session.messages({ agentId, last: 50 });
+    const messages = "deny" in found ? [] : found;
+    const newest = messages.at(-1)?.uuid;
+    if (newest !== undefined) lastSeen.set(agentId, newest);
+    const { ignore, agents } = await paths($);
+    if (!(await $.fs.exists(ignore))) await $.fs.write(ignore, "*\n");
+    const file = `${agents}/${agentFile(agentId)}`;
+    const prev = (await $.fs.exists(file)) ? await $.fs.read(file) : "";
+    await $.fs.write(file, prev + agentEntry(agent, messages, answer, seen !== undefined));
+  } catch (err) {
+    $.ui.toast(`breadcrumbs: subagent not logged (${err instanceof Error ? err.message : String(err)})`);
+  }
+};
+
+/** Agents whose loop may still take another turn: their log stays apart. */
+const LIVE = new Set<AgentInfo["status"]>(["pending", "running", "waiting", "idle"]);
+
+/**
+ * Moves the logs of subagents that are done into PROGRESS.md and deletes them.
+ * With `isAll`, every log goes, live agents' too: the session is ending.
+ */
+export const mergeAgents = async ($: EngineInterface, isAll = false) => {
+  const { file, agents } = await paths($);
+  if (!(await $.fs.exists(agents))) return;
+  const live = isAll
+    ? new Set<string>()
+    : new Set((await $.agent.list()).filter((a) => LIVE.has(a.status)).map((a) => agentFile(a.id)));
+  const logs = (await $.fs.list(agents)).filter(
+    (f) => f.kind === "file" && f.name.endsWith(".md") && !live.has(f.name),
+  );
+  // oldest first, so the merged entries keep the order they happened in
+  logs.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let merged = "";
+  for (const log of logs) {
+    const text = (await $.fs.read(`${agents}/${log.name}`)).trim();
+    if (text !== "") merged += `\n${text}\n`;
+  }
+  if (merged !== "") {
+    const prev = (await $.fs.exists(file)) ? await $.fs.read(file) : "# Progress\n";
+    await $.fs.write(file, prev.trimEnd() + "\n" + merged);
+  }
+  for (const log of logs) await removeFile($, agents, log.name);
+};
+
 const record = async ($: EngineInterface) => {
   $.ui.status("breadcrumbs: writing progress");
   try {
+    // finished subagents first, so the main entry and any clear include them
+    await mergeAgents($);
     const reply = await $.model.fork({ prompt: FORK_PROMPT });
     if (!reply.isAnswered) {
       if (reply.reason !== "nothing-to-fork") $.ui.toast(`breadcrumbs: no summary (${reply.reason})`);
@@ -179,9 +297,10 @@ export const register: Register = (on) => {
 
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
-    if (e.agentId === undefined && e.reason === "answer" && (await resolveEnabled($)).isEnabled) {
+    if (e.reason === "answer" && (await resolveEnabled($)).isEnabled) {
       // Detached so the turn ends first; the fork and the compaction run after it.
-      void record($);
+      if (e.agentId === undefined) void record($);
+      else void recordAgent($, e.agentId, e.answer);
     }
     return result;
   });
@@ -189,6 +308,8 @@ export const register: Register = (on) => {
   on("session.end", async ($, e, next) => {
     if (e.reason === "clear" || e.reason === "prompt_input_exit") {
       try {
+        // subagent logs left over go into PROGRESS.md before it is archived
+        await mergeAgents($, true);
         const { dir, file } = await paths($);
         if (await $.fs.exists(file)) {
           const name = `PROGRESS.${stamp()}.md`;
