@@ -6,7 +6,7 @@ After every answered turn, breadcrumbs asks the model (a fork of the session, so
 
 When the session ends through `/clear` or by exiting (`/exit`, ctrl+c, ctrl+d), `PROGRESS.md` is renamed to `PROGRESS.<YYYYMMDD-HHMMSS>.md`, so the next session starts a fresh log.
 
-The mod writes a `.gitignore` containing `*` into `.claude/breadcrumbs/`, so the logs stay out of git. Delete or edit that file if you want them tracked; the mod only creates it when it is missing.
+The mod writes a `.gitignore` containing `*` into `.claude/breadcrumbs/`, so the logs stay out of git. Edit that file if you want them tracked; the mod creates it when it is missing.
 
 ## Install
 
