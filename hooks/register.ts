@@ -25,6 +25,14 @@ TITLE: one line naming the task
 
 Use at most 8 bullets. Be concrete: name files, functions and values. Write it so a fresh session with no other context can carry on.`;
 
+/** Automatic continuations in a row; only a person's own prompt starts the count again. */
+const MAX_CONTINUATIONS = 25;
+
+/** The plugin's prompt that starts the next part once the context is cleared. */
+export const continuationPrompt = (next: string) =>
+  `Continue with the next part: ${next}
+The original request and the progress log above are your history. Call Checkpoint when this part is done, with status "done" once the whole original request is finished.`;
+
 /** The tool the model calls at the end of each self-contained part of a request. */
 export const CHECKPOINT = "Checkpoint";
 export const CHECKPOINT_RESULT =
@@ -316,6 +324,10 @@ type State = {
   isRunning: boolean;
   /** The last Checkpoint call of a main turn, waiting for that turn to end. */
   pending?: Pending;
+  /** Continuations submitted since the person's last own prompt. */
+  continuations: number;
+  /** The person's last own prompt, pinned in every clear. */
+  request?: string;
 };
 
 type Pending = {
@@ -429,7 +441,9 @@ const record = async ($: EngineInterface, st: State, gen: number, turn: number) 
     if (!(await resolveEnabled($)).isEnabled || !(await isCurrent())) return;
     try {
       const { file } = await paths($);
-      const compacted = await $.session.compact({ instructions: clearInstructions(await readText($, file)) });
+      const compacted = await $.session.compact({
+        instructions: clearInstructions(await readText($, file), st.request),
+      });
       if (compacted.skip !== undefined) $.ui.toast(`breadcrumbs: logged, context kept (${compacted.skip})`);
       else $.ui.toast(`breadcrumbs: "${title}" done, context cleared to PROGRESS.md`);
     } catch (err) {
@@ -442,6 +456,50 @@ const record = async ($: EngineInterface, st: State, gen: number, turn: number) 
   } finally {
     $.ui.status(undefined);
   }
+};
+
+/**
+ * After a checkpoint turn ended with an answer and no turn runs: clears the
+ * context to the log, then for a part submits the continuation. A turn that
+ * started meanwhile (a background notification) makes the compaction reject;
+ * the pending checkpoint then waits for that turn's end.
+ */
+const flushCheckpoint = async ($: EngineInterface, st: State) => {
+  const p = st.pending;
+  if (p === undefined || !p.isReady || p.isCancelled || st.isRunning) return;
+  const isCurrent = async () => p.gen === st.generation && (await $.session.id()) === p.sessionId;
+  if (!(await isCurrent()) || !(await resolveEnabled($)).isEnabled) {
+    st.pending = undefined;
+    return;
+  }
+  let skip: string | undefined;
+  try {
+    const { file } = await paths($);
+    skip = (await $.session.compact({ instructions: clearInstructions(await readText($, file), st.request) })).skip;
+  } catch {
+    // a turn is running: the next turn end tries again
+    return;
+  }
+  if (st.pending === p) st.pending = undefined;
+  if (skip !== undefined) {
+    $.ui.toast(`breadcrumbs: logged, context kept (${skip})`);
+    return;
+  }
+  if (p.status === "done") {
+    $.ui.toast(`breadcrumbs: "${p.title}" done, context cleared to PROGRESS.md`);
+    return;
+  }
+  // the person typed while the context was being cleared, or the session moved on
+  if (p.isCancelled || !(await isCurrent())) return;
+  if (st.continuations >= MAX_CONTINUATIONS) {
+    $.ui.toast(`breadcrumbs: ${MAX_CONTINUATIONS} parts in a row, stopped; send a prompt to go on`);
+    return;
+  }
+  st.continuations++;
+  // not awaited: the queue must not wait on the turn this starts
+  $.prompt.submit({ text: continuationPrompt(p.next ?? "") }).catch((err: unknown) => {
+    $.ui.toast(`breadcrumbs: could not continue (${err instanceof Error ? err.message : String(err)})`);
+  });
 };
 
 /**
@@ -541,7 +599,14 @@ export const runCommand = async ($: EngineInterface, args: string): Promise<stri
 };
 
 export const register: Register = (on) => {
-  const st: State = { generation: 0, mainTurns: 0, queue: Promise.resolve(), isInteractive: true, isRunning: false };
+  const st: State = {
+    generation: 0,
+    mainTurns: 0,
+    queue: Promise.resolve(),
+    isInteractive: true,
+    isRunning: false,
+    continuations: 0,
+  };
 
   on("session.start", async ($, e, next) => {
     // tool.list may have been answered before a -p run said so
@@ -610,25 +675,37 @@ export const register: Register = (on) => {
 
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
-    if (!st.isInteractive || e.reason !== "answer" || !(await resolveEnabled($)).isEnabled) return result;
     const gen = st.generation;
     if (e.agentId === undefined) {
-      const turn = st.mainTurns;
-      // Detached so the turn ends first; the fork and the compaction run after it.
-      void enqueue(st, () => record($, st, gen, turn));
-    } else {
-      // read now: the engine drops a finished agent from the list soon after.
-      // Workflow agents and the engine's own forks carry ids no list names: skip them.
-      const agentId = e.agentId;
-      const agent = (await $.agent.list()).find((a) => a.id === agentId);
-      if (agent !== undefined) void enqueue(st, () => recordAgent($, st, gen, agent, e.answer));
+      st.isRunning = false;
+      const p = st.pending;
+      // this turn called Checkpoint: its entry is written, so no fork
+      const isOwn = p !== undefined && !p.isReady && p.turnId === e.turnId;
+      if (isOwn) {
+        if (e.reason === "answer") p.isReady = true;
+        else st.pending = undefined;
+      } else if (st.isInteractive && e.reason === "answer" && (await resolveEnabled($)).isEnabled) {
+        const turn = st.mainTurns;
+        // Detached so the turn ends first; the fork and the compaction run after it.
+        void enqueue(st, () => record($, st, gen, turn));
+      }
+      // a checkpoint waiting on this turn's end, its own or a background one's
+      if (st.pending?.isReady) void enqueue(st, () => flushCheckpoint($, st));
+      return result;
     }
+    if (!st.isInteractive || e.reason !== "answer" || !(await resolveEnabled($)).isEnabled) return result;
+    // read now: the engine drops a finished agent from the list soon after.
+    // Workflow agents and the engine's own forks carry ids no list names: skip them.
+    const agentId = e.agentId;
+    const agent = (await $.agent.list()).find((a) => a.id === agentId);
+    if (agent !== undefined) void enqueue(st, () => recordAgent($, st, gen, agent, e.answer));
     return result;
   });
 
   on("session.end", async ($, e, next) => {
     // anything still queued belongs to the conversation that is ending
     st.generation++;
+    st.pending = undefined;
     try {
       // fs writes only, then at most one process: this fits the hook's short budget
       await mergeAgents($, e.sessionId, true);

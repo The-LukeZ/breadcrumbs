@@ -148,8 +148,14 @@ const world = (on: On, opts: World = {}) => {
   });
   // the engine's own pool, beneath the plugin's tool.list hook
   on("tool.list", () => ({ value: [] }));
+  // the plugin's own continuations; a test's prompts pass through as typed
+  const submits: string[] = [];
+  on("prompt.submit", (_, e) => {
+    if (e.origin.kind === "plugin") submits.push(e.text);
+    return { text: e.text };
+  });
 
-  return { files, toasts, runs, compactions, reads, calls, s, put };
+  return { files, toasts, runs, compactions, reads, calls, s, put, submits };
 };
 
 const answer = { answer: "ok", durationMs: 1, isAborted: false, turnId: "t1", reason: "answer" } as const;
@@ -438,6 +444,96 @@ test("two checkpoint calls in one turn log two entries", async ($, on) => {
   const log = w.files.get(PROGRESS) ?? "";
   expect(log.indexOf("part · Repo")).toBeLessThan(log.indexOf("DONE · Handlers"));
   expect(log).toContain(OWN);
+});
+
+/** One main turn that calls Checkpoint and ends with `reason`. */
+const checkpointTurn = async ($: Engine, turnId: string, input: Checkpoint = PART, reason = "answer") => {
+  await $.turn.start({ text: "go", turnId });
+  await checkpoint($, input);
+  await $.turn.complete({ ...answer, turnId, reason, isAborted: reason === "aborted" } as never);
+};
+
+test("a part checkpoint clears the context and submits the continuation", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await checkpointTurn($, "t1");
+  await until(clock, () => w.submits.length > 0);
+
+  expect(w.compactions).toHaveLength(1);
+  expect(w.compactions[0]).toContain("part · Repo");
+  expect(w.calls.fork).toBe(0);
+  expect(w.submits[0]?.startsWith("Continue with the next part: handlers")).toBe(true);
+});
+
+test("a done checkpoint clears without continuing", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await checkpointTurn($, "t1", { title: "Bot", summary: "- all built", status: "done" });
+  await until(clock, () => w.toasts.length > 0);
+
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toEqual([]);
+  expect(w.toasts[0]).toContain('"Bot" done, context cleared');
+});
+
+test("the last checkpoint call of a turn decides", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await checkpoint($, { title: "Bot", summary: "- all built", status: "done" });
+  await $.turn.complete(answer);
+  await until(clock, () => w.toasts.length > 0);
+  await clock.advance(20);
+
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toEqual([]);
+});
+
+test("an aborted checkpoint turn keeps its entry but neither clears nor continues", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await checkpointTurn($, "t1", PART, "aborted");
+  await until(clock, () => w.files.has(PROGRESS));
+  await clock.advance(20);
+
+  expect(w.files.get(PROGRESS)).toContain("part · Repo");
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+  expect(w.calls.fork).toBe(0);
+});
+
+test("the loop stops after 25 continuations in a row", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  for (let i = 1; i <= 26; i++) {
+    await checkpointTurn($, `t${i}`);
+    await until(clock, () => w.compactions.length === i);
+    await clock.advance(5);
+  }
+
+  expect(w.submits).toHaveLength(25);
+  expect(w.toasts.at(-1)).toContain("25 parts in a row");
+});
+
+test("a /clear while a continuation is pending submits nothing", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await $.turn.complete(answer);
+  await $.session.end(end("clear"));
+  w.s.sessionId = "s2";
+  await clock.advance(50);
+
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
 });
 
 // ---- subagents
