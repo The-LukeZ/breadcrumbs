@@ -12,10 +12,13 @@ export const PLAN_SKILLS: ReadonlySet<string> = new Set([
 /** Keys the engine adds to a tool's input that are not the tool's own arguments. */
 const RESERVED_KEYS = new Set(["tool", "tool_use_id", "agentId", "requestMeta", "consent"]);
 
-/** A tool call as text to scan: its own arguments as JSON, a newline, then its output. */
+/** A tool call as raw text to scan: its own string arguments, one per line, a newline, then its output. */
 export const callText = (input: Record<string, unknown>, result: { result?: unknown; text?: string }): string => {
-  const args = Object.fromEntries(Object.entries(input).filter(([k]) => !RESERVED_KEYS.has(k)));
-  return `${JSON.stringify(args)}\n${result.text ?? JSON.stringify(result.result)}`;
+  const args = Object.entries(input)
+    .filter(([k, v]) => !RESERVED_KEYS.has(k) && typeof v === "string")
+    .map(([, v]) => v);
+  const out = result.text ?? (typeof result.result === "string" ? result.result : JSON.stringify(result.result));
+  return `${args.join("\n")}\n${out}`;
 };
 
 /** Every N in `Task N: complete`, once each, in order. */
@@ -28,16 +31,9 @@ export const completedIn = (text: string): number[] => {
   return found;
 };
 
-/** Undoes JSON string escaping of backslashes and quotes, so a serialized command reads as typed. */
-const unescapeJson = (text: string) => {
-  const json = text.startsWith('{"');
-  const whitespace: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
-  return text.replace(/\\([\\"nrt])/g, (m, c: string) => (c in whitespace ? (json ? (whitespace[c] ?? m) : m) : c));
-};
-
 /** The first `.superpowers/sdd/<dir>/progress.md` path in the text, with `/` for any slash and quotes dropped. A path with spaces needs quotes. */
 export const ledgerPathIn = (text: string): string | undefined => {
-  const t = unescapeJson(text).replace(/\\+/g, "/");
+  const t = text.replace(/\\+/g, "/");
   const start = /(?:\/|[\w.~][^\s"'<>=/]*\/)/.source;
   const quoted = new RegExp(String.raw`["']((?:${start}[^"']*?)?\.superpowers/sdd/[^/"']+/progress\.md)["']`).exec(t);
   if (quoted) return quoted[1] ?? undefined;
@@ -47,7 +43,7 @@ export const ledgerPathIn = (text: string): string | undefined => {
 
 /** The script and plan of a `<path>task-done <plan> <N> ...` call, unquoted. */
 export const taskDoneIn = (text: string): { script: string; plan: string } | undefined => {
-  const m = unescapeJson(text).match(
+  const m = text.match(
     /(?:"([^"]*[/\\]task-done)"|'([^']*[/\\]task-done)'|([^\s"']*[/\\]task-done))\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))/,
   );
   if (!m) return undefined;

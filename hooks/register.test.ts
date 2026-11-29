@@ -164,38 +164,40 @@ test("ledgers and plans give their plan path, tasks and last task", async () => 
 });
 
 test("callText leaves out the reserved keys and reads the core text", async () => {
-  const t = callText({ tool: "Bash", tool_use_id: "u", command: "ls" }, { result: {}, text: "out" });
-  expect(t).toBe('{"command":"ls"}\nout');
+  expect(callText({ tool: "Bash", tool_use_id: "u", command: "ls" }, { result: {}, text: "out" })).toBe("ls\nout");
+  expect(callText({ command: "ls", n: 3 }, { result: "raw" })).toBe("ls\nraw");
+  expect(callText({}, { result: { a: 1 } })).toBe('\n{"a":1}');
 });
 
-test("ledger paths and task-done calls are found in a serialized call", async () => {
-  const ser = (command: string) => callText({ tool: "Bash", command }, { text: "" });
-  expect(ledgerPathIn(ser("echo x >>/repo/.superpowers/sdd/p/progress.md"))).toBe(
+test("ledger paths and task-done calls are found in a tool call's raw text", async () => {
+  const call = (command: string, text = "") => callText({ tool: "Bash", command }, { text });
+  const win = "C:\\repo\\new\\tmp\\.superpowers\\sdd\\p\\progress.md";
+  const want = "C:/repo/new/tmp/.superpowers/sdd/p/progress.md";
+  expect(ledgerPathIn(call("x", win))).toBe(want);
+  expect(ledgerPathIn(call("Add-Content " + win + " y"))).toBe(want);
+  expect(ledgerPathIn(call("echo x >>/repo/.superpowers/sdd/p/progress.md"))).toBe(
     "/repo/.superpowers/sdd/p/progress.md",
   );
-  expect(ledgerPathIn(ser("run --path=/r/.superpowers/sdd/p/progress.md"))).toBe("/r/.superpowers/sdd/p/progress.md");
-  expect(ledgerPathIn(ser("cat /r/.superpowers/sdd/p/progress.md.bak"))).toBeUndefined();
-  expect(ledgerPathIn(ser("cat /r/.superpowers/sdd/p/progress.mdx"))).toBeUndefined();
-  const spaced = "Add-Content 'C:\\Users\\John Doe\\r\\.superpowers\\sdd\\p\\progress.md' x";
-  expect(ledgerPathIn(ser(spaced))).toBe("C:/Users/John Doe/r/.superpowers/sdd/p/progress.md");
-  expect(ledgerPathIn(spaced)).toBe("C:/Users/John Doe/r/.superpowers/sdd/p/progress.md");
-  expect(taskDoneIn(ser('/s/executing-plans/scripts/task-done "docs/plan.md" 3 abc -- x'))).toEqual({
+  expect(ledgerPathIn(call("run --path=/r/.superpowers/sdd/p/progress.md"))).toBe("/r/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn(call("cat /r/.superpowers/sdd/p/progress.md.bak"))).toBeUndefined();
+  expect(ledgerPathIn(call("cat /r/.superpowers/sdd/p/progress.mdx"))).toBeUndefined();
+  expect(ledgerPathIn(call("cat repo/.superpowers/sdd/p/progress.md"))).toBe("repo/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn(call("cat sub/dir/.superpowers/sdd/p/progress.md"))).toBe(
+    "sub/dir/.superpowers/sdd/p/progress.md",
+  );
+  expect(ledgerPathIn(call("cat <<EOF\nTask 1: complete\nEOF\n/repo/.superpowers/sdd/p/progress.md"))).toBe(
+    "/repo/.superpowers/sdd/p/progress.md",
+  );
+  expect(ledgerPathIn(call("Add-Content 'C:\\Users\\John Doe\\r\\.superpowers\\sdd\\p\\progress.md' x"))).toBe(
+    "C:/Users/John Doe/r/.superpowers/sdd/p/progress.md",
+  );
+  const script = "C:\\s\\executing-plans\\scripts\\task-done";
+  expect(taskDoneIn(call('/s/executing-plans/scripts/task-done "docs/plan.md" 3 abc -- x'))).toEqual({
     script: "/s/executing-plans/scripts/task-done",
     plan: "docs/plan.md",
   });
-  expect(taskDoneIn(ser('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3'))?.plan).toBe("docs/my plan.md");
-  const win = '& "C:\\s\\executing-plans\\scripts\\task-done" docs\\plan.md 3 abc -- x';
-  expect(taskDoneIn(ser(win))).toEqual({
-    script: "C:\\s\\executing-plans\\scripts\\task-done",
-    plan: "docs\\plan.md",
-  });
-  const found = taskDoneIn(ser(win));
+  expect(taskDoneIn(call('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3'))?.plan).toBe("docs/my plan.md");
+  const found = taskDoneIn(call('& "' + script + '" docs\\plan.md 3 abc -- x'));
+  expect(found).toEqual({ script, plan: "docs\\plan.md" });
   expect(workspaceScript(found?.script ?? "")).toBe("C:\\s\\subagent-driven-development/scripts/sdd-workspace");
-});
-
-test("relative ledger paths and paths after a newline are found", async () => {
-  expect(ledgerPathIn("cat repo/.superpowers/sdd/p/progress.md")).toBe("repo/.superpowers/sdd/p/progress.md");
-  expect(ledgerPathIn("cat sub/dir/.superpowers/sdd/p/progress.md")).toBe("sub/dir/.superpowers/sdd/p/progress.md");
-  const command = "cat <<EOF" + "\nTask 1: complete\nEOF\n/repo/.superpowers/sdd/p/progress.md";
-  expect(ledgerPathIn(callText({ command }, { text: "" }))).toBe("/repo/.superpowers/sdd/p/progress.md");
 });
