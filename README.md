@@ -4,7 +4,7 @@ A Claude Code mod that works like a better autocompact.
 
 After every answered turn, breadcrumbs asks the model (a fork of the session, so it reads the prompt cache) to write a short progress entry and to judge whether the task is finished. The entry is appended to `.claude/breadcrumbs/PROGRESS.md` in the project root. When the model says the task is done, the conversation is cleared and replaced by the contents of `PROGRESS.md`, so the next task starts with an almost empty context that still knows what happened before.
 
-When the session ends through `/clear` or by exiting (`/exit`, ctrl+c, ctrl+d), `PROGRESS.md` is renamed to `PROGRESS.<YYYYMMDD-HHMMSS>.md`, so the next session starts a fresh log.
+Each `PROGRESS.md` records which session wrote it. When the session ends through `/clear` or by exiting (`/exit`, ctrl+c, ctrl+d), the file is renamed to `PROGRESS.<YYYYMMDD-HHMMSS>.md`. A session that ended any other way (a resume, a closed terminal) leaves its log in place, and the next session archives it before writing its first entry. Either way, each session starts a fresh log. The newest 20 archives are kept; older ones are deleted when a session starts.
 
 The mod writes a `.gitignore` containing `*` into `.claude/breadcrumbs/`, so the logs stay out of git. Edit that file if you want them tracked; the mod creates it when it is missing.
 
@@ -55,8 +55,10 @@ claude --plugin-dir ./path/to/breadcrumbs
 
 ## Behaviour notes
 
-- Aborted turns and errors are not logged.
-- Each subagent turn is logged without a model call: the files it changed, the commands it ran and the start of its report. The entry goes to the agent's own file, `.claude/breadcrumbs/agents/<agentId>.md`. Once the agent is no longer running, the next main turn moves its entries into `PROGRESS.md`, ahead of the main entry. Logs left over are merged when the session ends.
-- A resumed subagent keeps its id, so its new entry is marked `(resumed)` and lists only what the new run did. Workflow agents and the engine's own forks are not logged.
-- If you send a new prompt before the clear runs, the context is kept and only the entry is logged.
-- Clearing runs Claude Code's own compaction, with instructions that make the summary the contents of `PROGRESS.md`. `/compact` and automatic compaction are left alone.
+- Aborted turns, errors and `-p` runs are not logged.
+- Each subagent turn is logged without a model call: the files it changed, the commands it ran and the start of its report. The entry goes to the agent's own file, `.claude/breadcrumbs/agents/<sessionId>--<agentId>.md`. Once the agent is no longer running, the next main turn moves its entries into `PROGRESS.md`, ahead of the main entry. Logs left over are merged when the session ends, however it ends.
+- A resumed subagent keeps its id. breadcrumbs stores the last transcript row it logged for each agent, so the new entry is marked `(resumed)` and lists only what the new run did. Workflow agents and the engine's own background forks are not logged; forked skills are, since they are listed as agents.
+- If you send a new prompt before the clear runs, the context is kept and only the entry is logged. The same holds when you turn breadcrumbs off while an entry is being written. A `/clear` at that moment drops the entry, so it never lands in the new session's log.
+- Clearing runs Claude Code's own compaction, with instructions that make the summary the log. The newest 10 entries go in full and older ones as titles only, so the summary stays short; `PROGRESS.md` itself keeps everything. `/compact` and automatic compaction are left alone.
+- Two sessions working in the same project at the same time archive each other's log whenever they write. Entries never mix, but each session's log only holds its entries since the other one last wrote.
+- The on/off setting is keyed by the project root. After `/cd` or in a worktree, the root differs, and so does the setting.

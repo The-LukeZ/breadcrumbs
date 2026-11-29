@@ -1,12 +1,17 @@
 import { expect, mock, test } from "claude-code/testing";
 import type { AgentInfo, On, SessionMessage } from "claude-code";
-import type { Engine } from "claude-code/testing";
-import { agentEntry, parseReply } from "./register";
+import type { Engine, MockClock } from "claude-code/testing";
+import { agentEntry, clearInstructions, normRoot, parseReply, trimLog } from "./register";
 
 const ROOT = "/repo";
-const PROGRESS = `${ROOT}/.claude/breadcrumbs/PROGRESS.md`;
-const IGNORE = `${ROOT}/.claude/breadcrumbs/.gitignore`;
-const AGENT_LOG = `${ROOT}/.claude/breadcrumbs/agents/agent-1.md`;
+const BC = `${ROOT}/.claude/breadcrumbs`;
+const PROGRESS = `${BC}/PROGRESS.md`;
+const IGNORE = `${BC}/.gitignore`;
+const SID = "s1";
+const AGENT_LOG = `${BC}/agents/${SID}--agent-1.md`;
+/** A log this session owns, as the plugin writes its head. */
+const OWN = `# Progress\n<!-- breadcrumbs session ${SID} -->\n`;
+const ARCHIVE_RE = /PROGRESS\.\d{8}-\d{6}(-\d+)?\.md$/;
 
 const AGENT_MESSAGES: SessionMessage[] = [
   {
@@ -33,18 +38,36 @@ const USAGE = {
   cache_read_input_tokens: 0,
 };
 
-/** The engine beneath the plugin: files in memory, a scripted fork, recorded toasts and moves. */
-const world = (on: On, forkReply: string, store: Record<string, unknown> = {}, agents: AgentInfo[] = []) => {
-  mock.store(on, store);
+type World = {
+  fork?: string | { isAnswered: false; reason: string };
+  store?: Record<string, unknown>;
+  agents?: AgentInfo[];
+  /** How process.run behaves: exits 1, does the move or delete, or rejects. */
+  run?: "fail" | "ok" | "reject";
+  platform?: "linux" | "windows";
+  compact?: "ok" | "skip";
+};
+
+/** The engine beneath the plugin: files in memory, a scripted fork, recorded calls. */
+const world = (on: On, opts: World = {}) => {
+  mock.store(on, opts.store ?? {});
   const files = new Map<string, string>();
+  const mtimes = new Map<string, number>();
+  let tick = 0;
+  const put = (p: string, text: string) => {
+    files.set(p, text);
+    mtimes.set(p, ++tick);
+  };
   const toasts: string[] = [];
   const runs: (readonly string[])[] = [];
   const compactions: (string | undefined)[] = [];
-  let toasted: () => void = () => {};
-  const nextToast = () => new Promise<void>((resolve) => (toasted = resolve));
+  const reads: Record<string, unknown>[] = [];
+  const calls = { fork: 0, list: 0 };
+  const s = { sessionId: SID };
 
   on("session.root", () => ({ value: ROOT }));
-  on("session.info", () => ({ value: { transcriptPath: "/t.jsonl", platform: "linux" } }) as never);
+  on("session.id", () => ({ value: s.sessionId }));
+  on("session.info", () => ({ value: { transcriptPath: "/t.jsonl", platform: opts.platform ?? "linux" } }) as never);
   on("fs.exists", (_, e) => {
     const p = norm(e.path);
     return { value: files.has(p) || [...files.keys()].some((f) => f.startsWith(`${p}/`)) };
@@ -55,60 +78,89 @@ const world = (on: On, forkReply: string, store: Record<string, unknown> = {}, a
     return { value: text };
   });
   on("fs.write", (_, e) => {
-    files.set(norm(e.path), e.text);
+    put(norm(e.path), e.text);
     return { value: undefined };
   });
   on("fs.list", (_, e) => {
     const dir = `${norm(e.path ?? ROOT)}/`;
     const names = [...files.keys()].filter((p) => p.startsWith(dir) && !p.slice(dir.length).includes("/"));
     return {
-      value: names.map((p) => ({ name: p.slice(dir.length), kind: "file", size: 0, mtimeMs: 0, isLink: false })),
+      value: names.map((p) => ({
+        name: p.slice(dir.length),
+        kind: "file",
+        size: (files.get(p) ?? "").length,
+        mtimeMs: mtimes.get(p) ?? 0,
+        isLink: false,
+      })),
     } as never;
   });
-  on("agent.list", () => ({ value: agents }));
+  on("agent.list", () => {
+    calls.list++;
+    return { value: opts.agents ?? [] };
+  });
   on("session.messages", (_, e) => {
+    reads.push({ ...e });
+    if (e.agentId === "agent-d") return { value: { deny: "no transcript" } } as never;
     if (e.agentId !== "agent-r") return { value: AGENT_MESSAGES } as never;
     // the resumed agent: its first run, then only the rows after the anchor
-    const first = [
-      {
-        role: "assistant",
-        text: "",
-        uuid: "r1",
-        toolUses: [{ tool_use_id: "a", tool: "Write", input: { file_path: "old.ts" } }],
-      },
-    ];
-    const second = [
-      {
-        role: "assistant",
-        text: "",
-        uuid: "r2",
-        toolUses: [{ tool_use_id: "b", tool: "Write", input: { file_path: "new.ts" } }],
-      },
-    ];
-    return { value: e.after === "r1" ? second : first } as never;
+    const row = (uuid: string, path: string) => ({
+      role: "assistant",
+      text: "",
+      uuid,
+      toolUses: [{ tool_use_id: uuid, tool: "Write", input: { file_path: path } }],
+    });
+    return { value: e.after === "r1" ? [row("r2", "new.ts")] : [row("r1", "old.ts")] } as never;
   });
   on("process.run", (_, e) => {
     runs.push(e.argv);
-    return { value: { exitCode: 1, stdout: "", stderr: "no mv here" } } as never;
+    if (opts.run === "reject") throw new Error("spawn failed");
+    if (opts.run !== "ok") return { value: { exitCode: 1, stdout: "", stderr: "no shell here" } } as never;
+    const cwd = norm(e.init?.cwd ?? ROOT);
+    const args = e.argv.filter((a) => !a.startsWith("/") && !a.startsWith("-"));
+    if (args.includes("mv") || args.includes("move")) {
+      const [from, to] = args.slice(-2).map((a) => `${cwd}/${a}`);
+      put(to ?? "", files.get(from ?? "") ?? "");
+      files.delete(from ?? "");
+    } else {
+      for (const a of args.slice(args.includes("del") ? 2 : 1)) files.delete(`${cwd}/${a.replace(/\\/g, "/")}`);
+    }
+    return { value: { exitCode: 0, stdout: "", stderr: "" } } as never;
   });
-  on("model.fork", () => ({ value: { isAnswered: true, text: forkReply, usage: USAGE } }) as never);
+  on("model.fork", () => {
+    calls.fork++;
+    const f = opts.fork ?? "STATUS: CONTINUE\nTITLE: x\n- y";
+    return { value: typeof f === "string" ? { isAnswered: true, text: f, usage: USAGE } : f } as never;
+  });
   on("session.compact", (_, e) => {
     compactions.push(e.instructions);
+    if (opts.compact === "skip") return { skip: "another plugin said no" } as never;
     return { messages: [{ role: "user", text: "core summary", toolUses: [] }] };
   });
+  on("turn.start", (_, e) => ({ turnId: e.turnId }));
   on("turn.complete", (_, e) => ({ text: e.answer }));
+  on("session.start", (_, e) => ({ cwd: e.cwd }));
   on("session.end", (_, e) => ({ sessionId: e.sessionId }));
+  on("command.register", () => ({ value: undefined }) as never);
   on("ui.status", () => ({ value: undefined }));
   on("ui.toast", (_, e) => {
     toasts.push(e.text);
-    toasted();
     return { value: undefined };
   });
 
-  return { files, toasts, runs, nextToast, compactions };
+  return { files, toasts, runs, compactions, reads, calls, s, put };
 };
 
 const answer = { answer: "ok", durationMs: 1, isAborted: false, turnId: "t1", reason: "answer" } as const;
+const end = (reason: "clear" | "prompt_input_exit" | "resume") =>
+  ({ reason, sessionId: SID, resume: undefined as never }) as const;
+
+/** Moves the clock until `done` holds; the detached work runs on its waits. */
+const until = async (clock: MockClock, done: () => boolean) => {
+  for (let i = 0; i < 50 && !done(); i++) await clock.advance(1);
+};
+const archived = (files: Map<string, string>) => [...files.keys()].filter((p) => ARCHIVE_RE.test(p));
+
+// ---- parsing and formatting
 
 test("a DONE reply parses into status, title and bullets", async () => {
   const r = parseReply("STATUS: DONE\nTITLE: Add login form\n- wrote src/login.tsx\n- tests pass");
@@ -128,35 +180,10 @@ test("a reply with no status line counts as CONTINUE", async () => {
   expect(parseReply("- did a thing").isDone).toBe(false);
 });
 
-test("a DONE turn logs the entry, writes .gitignore and clears the context to the log", async ($, on) => {
-  const clock = mock.clock(on);
-  const w = world(on, "STATUS: DONE\nTITLE: Fix parser\n- patched src/parse.ts");
-  const toast = w.nextToast();
-
-  await $.turn.complete(answer);
-  await clock.advance(1);
-  await toast;
-
-  expect(w.files.get(IGNORE)).toBe("*\n");
-  expect(w.files.get(PROGRESS)).toContain("DONE · Fix parser");
-  expect(w.files.get(PROGRESS)).toContain("- patched src/parse.ts");
-  expect(w.compactions).toHaveLength(1);
-  expect(w.compactions[0]).toContain("reproduced verbatim");
-  expect(w.compactions[0]).toContain("- patched src/parse.ts");
-  expect(w.toasts[0]).toContain("context cleared");
-});
-
-test("a CONTINUE turn logs the entry and keeps the context", async ($, on) => {
-  const clock = mock.clock(on);
-  const w = world(on, "STATUS: CONTINUE\nTITLE: Big refactor\n- step 1 of 3");
-
-  await $.turn.complete(answer);
-  await clock.advance(1);
-  for (let i = 0; i < 20 && !w.files.has(PROGRESS); i++) await clock.advance(1);
-
-  expect(w.files.get(PROGRESS)).toContain("in progress · Big refactor");
-  expect(w.compactions).toEqual([]);
-  expect(w.toasts).toEqual([]);
+test("an echoed format line reads as CONTINUE, and only the first status line counts", async () => {
+  expect(parseReply("STATUS: DONE or CONTINUE\nTITLE: x").isDone).toBe(false);
+  expect(parseReply("STATUS: CONTINUE\nSTATUS: DONE").isDone).toBe(false);
+  expect(parseReply("STATUS: DONE.\nTITLE: x").isDone).toBe(true);
 });
 
 test("a subagent entry lists changed files, commands and the report, not reads", async () => {
@@ -168,94 +195,320 @@ test("a subagent entry lists changed files, commands and the report, not reads",
   expect(entry).not.toContain("src/b.ts");
 });
 
-test("a subagent's turn goes to its own log, not PROGRESS.md", async ($, on) => {
+test("a long log is handed over with older entries as titles only", async () => {
+  const entries = Array.from({ length: 12 }, (_, i) => `## entry ${i}\n\n- body ${i}`).join("\n\n");
+  const log = trimLog(`${OWN}\n${entries}\n`);
+  expect(log).not.toContain("breadcrumbs session");
+  expect(log).toContain("- entry 0\n- entry 1");
+  expect(log).not.toContain("- body 1\n");
+  expect(log).toContain("## entry 11\n\n- body 11");
+  expect(log.startsWith("# Progress")).toBe(true);
+  expect(clearInstructions(`${OWN}\n${entries}`)).toContain(`(${log.length} characters)`);
+});
+
+test("project roots are keyed one way however they are spelled", async () => {
+  expect(normRoot("C:\\Repo\\")).toBe("c:/repo");
+  expect(normRoot("/home/me/Repo/")).toBe("/home/me/Repo");
+  expect(normRoot("/")).toBe("/");
+});
+
+// ---- main thread
+
+test("a DONE turn logs the entry, writes .gitignore and clears the context to the log", async ($, on) => {
   const clock = mock.clock(on);
-  const w = world(on, "STATUS: DONE\nTITLE: x\n- y", {}, [agent("running")]);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: Fix parser\n- patched src/parse.ts" });
 
-  await $.turn.complete({ ...answer, agentId: "agent-1" });
-  for (let i = 0; i < 20 && !w.files.has(AGENT_LOG); i++) await clock.advance(1);
+  await $.turn.complete(answer);
+  await until(clock, () => w.toasts.length > 0);
 
-  expect(w.files.get(AGENT_LOG)).toContain("- changed: src/a.ts");
+  expect(w.files.get(IGNORE)).toBe("*\n");
+  expect(w.files.get(PROGRESS)).toContain(`<!-- breadcrumbs session ${SID} -->`);
+  expect(w.files.get(PROGRESS)).toContain("DONE · Fix parser");
+  expect(w.compactions).toHaveLength(1);
+  expect(w.compactions[0]).toContain("reproduced verbatim");
+  expect(w.compactions[0]).toContain("- patched src/parse.ts");
+  expect(w.toasts[0]).toContain("context cleared");
+});
+
+test("a CONTINUE turn logs the entry and keeps the context", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: CONTINUE\nTITLE: Big refactor\n- step 1 of 3" });
+
+  await $.turn.complete(answer);
+  await until(clock, () => w.files.has(PROGRESS));
+
+  expect(w.files.get(PROGRESS)).toContain("in progress · Big refactor");
+  expect(w.compactions).toEqual([]);
+  expect(w.toasts).toEqual([]);
+});
+
+test("a fork error is toasted; nothing to fork is silent", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: { isAnswered: false, reason: "api-error" } });
+
+  await $.turn.complete(answer);
+  await until(clock, () => w.toasts.length > 0);
+  expect(w.toasts[0]).toContain("no summary (api-error)");
+  expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+test("a compaction another hook skips keeps the context and says so", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: x\n- y", compact: "skip" });
+
+  await $.turn.complete(answer);
+  await until(clock, () => w.toasts.length > 0);
+  expect(w.toasts[0]).toContain("context kept (another plugin said no)");
+});
+
+test("a DONE from before a newer turn does not clear that turn", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: x\n- y" });
+
+  await $.turn.complete(answer);
+  await $.turn.start({ text: "next", turnId: "t2" });
+  await until(clock, () => w.toasts.length > 0);
+
+  expect(w.files.get(PROGRESS)).toContain("DONE · x");
+  expect(w.compactions).toEqual([]);
+  expect(w.toasts[0]).toContain("a newer turn started");
+});
+
+test("two turns in a row log two entries, one after the other", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.complete(answer);
+  await $.turn.complete({ ...answer, turnId: "t2" });
+  await until(clock, () => w.calls.fork === 2 && (w.files.get(PROGRESS)?.split("in progress").length ?? 0) === 3);
+
+  expect(w.files.get(PROGRESS)?.split("in progress · x")).toHaveLength(3);
+});
+
+test("a /clear while the entry is being written keeps it out of the new log", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: x\n- y" });
+
+  await $.turn.complete(answer);
+  await $.session.end(end("clear"));
+  w.s.sessionId = "s2";
+  await clock.advance(20);
+
   expect(w.files.has(PROGRESS)).toBe(false);
   expect(w.compactions).toEqual([]);
 });
 
-test("a resumed subagent logs only what its new run did", async ($, on) => {
+test("a log another session left is archived before this session writes", async ($, on) => {
   const clock = mock.clock(on);
-  const w = world(on, "", {}, [agent("running", "agent-r")]);
-  const log = `${ROOT}/.claude/breadcrumbs/agents/agent-r.md`;
+  const w = world(on);
+  w.put(PROGRESS, "# Progress\n<!-- breadcrumbs session old -->\n\n## old entry\n");
+
+  await $.turn.complete(answer);
+  await until(clock, () => w.files.get(PROGRESS)?.includes(SID) ?? false);
+
+  expect(w.files.get(PROGRESS)).not.toContain("old entry");
+  expect(w.files.get(archived(w.files)[0] ?? "")).toContain("old entry");
+});
+
+test("a turn is not logged while breadcrumbs is off", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: x\n- y", store: { "enabled:global": false } });
+
+  await $.turn.complete(answer);
+  await $.turn.complete({ ...answer, agentId: "agent-1" });
+  await clock.advance(20);
+
+  // the setting stops it before any work: no fork, no agent lookup
+  expect(w.calls).toEqual({ fork: 0, list: 0 });
+  expect(w.files.size).toBe(0);
+});
+
+test("a -p run logs nothing", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: false });
+  await $.turn.complete(answer);
+  await clock.advance(20);
+
+  expect(w.calls.fork).toBe(0);
+  expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+// ---- subagents
+
+test("a subagent's turn goes to its own log, not PROGRESS.md", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { agents: [agent("running")] });
+
+  await $.turn.complete({ ...answer, agentId: "agent-1" });
+  await until(clock, () => w.files.has(AGENT_LOG));
+
+  expect(w.files.get(AGENT_LOG)).toContain("- changed: src/a.ts");
+  expect(w.files.has(PROGRESS)).toBe(false);
+  expect(w.reads[0]).toMatchObject({ agentId: "agent-1", last: 4096 });
+});
+
+test("a resumed subagent logs only what its new run did, from a stored anchor", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { agents: [agent("running", "agent-r")] });
+  const log = `${BC}/agents/${SID}--agent-r.md`;
 
   await $.turn.complete({ ...answer, agentId: "agent-r" });
-  for (let i = 0; i < 20 && !w.files.has(log); i++) await clock.advance(1);
+  await until(clock, () => w.files.has(log));
+  await clock.advance(5); // the anchor is stored after the write
+
   await $.turn.complete({ ...answer, agentId: "agent-r", turnId: "t2" });
-  for (let i = 0; i < 20 && !w.files.get(log)?.includes("resumed"); i++) await clock.advance(1);
+  await until(clock, () => w.files.get(log)?.includes("resumed") ?? false);
 
   const second = (w.files.get(log) ?? "").split("(resumed)")[1] ?? "";
   expect(second).toContain("new.ts");
   expect(second).not.toContain("old.ts");
+  expect(w.reads[1]).toMatchObject({ agentId: "agent-r", after: "r1" });
+});
+
+test("a subagent whose transcript is denied is still logged from its report", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { agents: [agent("running", "agent-d")] });
+  const log = `${BC}/agents/${SID}--agent-d.md`;
+
+  await $.turn.complete({ ...answer, agentId: "agent-d", answer: "did it" });
+  await until(clock, () => w.files.has(log));
+
+  expect(w.files.get(log)).toContain("- report: did it");
 });
 
 test("an agent no list names (a workflow's, an engine fork) is not logged", async ($, on) => {
   const clock = mock.clock(on);
-  const w = world(on, "");
+  const w = world(on);
 
   await $.turn.complete({ ...answer, agentId: "agent-1" });
-  await clock.advance(10);
+  await clock.advance(20);
 
+  // the lookup ran and found nothing, so nothing was read or written
+  expect(w.calls.list).toBe(1);
+  expect(w.reads).toEqual([]);
   expect(w.files.size).toBe(0);
+  expect(w.toasts).toEqual([]);
 });
 
-test("the next main turn merges a finished subagent's log into PROGRESS.md", async ($, on) => {
+test("the next main turn merges finished subagent logs into PROGRESS.md, oldest first", async ($, on) => {
   const clock = mock.clock(on);
-  const w = world(on, "STATUS: CONTINUE\nTITLE: Main\n- main step", {}, [agent("completed")]);
-  w.files.set(AGENT_LOG, "\n## 2026-11-29 10:00 · subagent Explore: find parser\n\n- changed: src/a.ts\n");
+  const w = world(on, {
+    fork: "STATUS: CONTINUE\nTITLE: Main\n- main step",
+    agents: [agent("completed"), agent("completed", "agent-2")],
+  });
+  w.put(`${BC}/agents/${SID}--agent-2.md`, "## first agent\n");
+  w.put(AGENT_LOG, "## second agent\n");
+  w.put(`${BC}/agents/other--agent-9.md`, "## another session's agent\n");
 
   await $.turn.complete(answer);
-  for (let i = 0; i < 20 && !w.files.get(PROGRESS)?.includes("Main"); i++) await clock.advance(1);
+  await until(clock, () => w.files.get(PROGRESS)?.includes("Main") ?? false);
 
   const progress = w.files.get(PROGRESS) ?? "";
-  expect(progress).toContain("subagent Explore: find parser");
-  expect(progress.indexOf("find parser")).toBeLessThan(progress.indexOf("Main"));
-  // no rm in the test engine: the log is emptied instead
+  expect(progress.indexOf("first agent")).toBeLessThan(progress.indexOf("second agent"));
+  expect(progress.indexOf("second agent")).toBeLessThan(progress.indexOf("Main"));
+  expect(progress).not.toContain("another session");
+  // emptied, not deleted: no process runs for a merge
   expect(w.files.get(AGENT_LOG)).toBe("");
+  expect(w.runs).toEqual([]);
 });
 
 test("a running subagent's log stays apart until the session ends", async ($, on) => {
   const clock = mock.clock(on);
-  const w = world(on, "STATUS: CONTINUE\nTITLE: Main\n- main step", {}, [agent("running")]);
-  w.files.set(AGENT_LOG, "## subagent entry\n");
+  const w = world(on, { agents: [agent("running")] });
+  w.put(AGENT_LOG, "## subagent entry\n");
 
   await $.turn.complete(answer);
-  for (let i = 0; i < 20 && !w.files.has(PROGRESS); i++) await clock.advance(1);
+  await until(clock, () => w.files.has(PROGRESS));
   expect(w.files.get(PROGRESS)).not.toContain("subagent entry");
 
-  await $.session.end({ reason: "clear", sessionId: "s1", resume: undefined as never });
-  const archived = [...w.files.keys()].find((p) => /PROGRESS\.\d{8}-\d{6}\.md$/.test(p));
-  expect(w.files.get(archived ?? "")).toContain("subagent entry");
+  await $.session.end(end("clear"));
+  expect(w.files.get(archived(w.files)[0] ?? "")).toContain("subagent entry");
 });
 
-test("/clear archives PROGRESS.md under a timestamp", async ($, on) => {
-  const w = world(on, "");
-  w.files.set(PROGRESS, "# Progress\n\n## entry\n");
+// ---- session end and housekeeping
 
-  await $.session.end({ reason: "clear", sessionId: "s1", resume: undefined as never });
+test("/clear moves PROGRESS.md to a timestamped archive", async ($, on) => {
+  const w = world(on, { run: "ok" });
+  w.put(PROGRESS, `${OWN}\n## entry\n`);
+
+  await $.session.end(end("clear"));
 
   expect(w.runs[0]?.[0]).toBe("mv");
-  const archived = [...w.files.keys()].find((p) => /PROGRESS\.\d{8}-\d{6}\.md$/.test(p));
-  expect(archived).toBeDefined();
-  expect(w.files.get(archived ?? "")).toBe("# Progress\n\n## entry\n");
-  expect(w.files.get(PROGRESS)).toBe("");
+  expect(w.files.has(PROGRESS)).toBe(false);
+  expect(w.files.get(archived(w.files)[0] ?? "")).toContain("## entry");
+});
+
+test("on Windows the archive moves through cmd", async ($, on) => {
+  const w = world(on, { run: "ok", platform: "windows" });
+  w.put(PROGRESS, `${OWN}\n## entry\n`);
+
+  await $.session.end(end("prompt_input_exit"));
+
+  expect(w.runs[0]?.slice(0, 5)).toEqual(["cmd", "/d", "/c", "move", "/Y"]);
+  expect(archived(w.files)).toHaveLength(1);
+});
+
+for (const run of ["fail", "reject"] as const) {
+  test(`a move that ${run}s falls back to copy and empty`, async ($, on) => {
+    const w = world(on, { run });
+    w.put(PROGRESS, `${OWN}\n## entry\n`);
+    await $.session.end(end("clear"));
+    expect(w.files.get(PROGRESS)).toBe("");
+    expect(w.files.get(archived(w.files)[0] ?? "")).toContain("## entry");
+  });
+}
+
+test("a blank PROGRESS.md is not archived", async ($, on) => {
+  const w = world(on);
+  w.put(PROGRESS, "");
+
+  await $.session.end(end("clear"));
+
+  expect(w.runs).toEqual([]);
+  expect(archived(w.files)).toEqual([]);
+});
+
+test("archives made in the same second do not overwrite each other", async ($, on) => {
+  const w = world(on);
+  w.put(PROGRESS, `${OWN}\n## one\n`);
+  await $.session.end(end("clear"));
+  w.put(PROGRESS, `${OWN}\n## two\n`);
+  await $.session.end(end("clear"));
+
+  const texts = archived(w.files).map((p) => w.files.get(p));
+  expect(texts).toHaveLength(2);
 });
 
 test("a resume leaves PROGRESS.md where it is", async ($, on) => {
-  const w = world(on, "");
-  w.files.set(PROGRESS, "# Progress\n");
+  const w = world(on);
+  w.put(PROGRESS, `${OWN}\n## entry\n`);
 
-  await $.session.end({ reason: "resume", sessionId: "s1", resume: undefined as never });
+  await $.session.end(end("resume"));
 
   expect(w.runs).toEqual([]);
-  expect(w.files.size).toBe(1);
+  expect(w.files.get(PROGRESS)).toContain("## entry");
 });
+
+test("session start deletes emptied agent logs and archives beyond the newest 20", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { run: "ok" });
+  w.put(`${BC}/agents/${SID}--done.md`, "");
+  w.put(`${BC}/agents/${SID}--live.md`, "## live\n");
+  for (let i = 0; i < 22; i++) w.put(`${BC}/PROGRESS.20260101-0000${String(i).padStart(2, "0")}.md`, `## ${i}\n`);
+
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: true });
+  await until(clock, () => w.runs.length > 0);
+
+  expect(w.files.has(`${BC}/agents/${SID}--done.md`)).toBe(false);
+  expect(w.files.has(`${BC}/agents/${SID}--live.md`)).toBe(true);
+  expect(archived(w.files)).toHaveLength(20);
+  // the two oldest went
+  expect(w.files.has(`${BC}/PROGRESS.20260101-000000.md`)).toBe(false);
+});
+
+// ---- /breadcrumbs
 
 /** Runs `/breadcrumbs <args>` through the engine, as the person typing it would. */
 const slash = async ($: Engine, args: string) =>
@@ -269,7 +522,7 @@ const slash = async ($: Engine, args: string) =>
   ).text;
 
 test("/breadcrumbs off turns it off for this project only", async ($, on) => {
-  world(on, "");
+  world(on);
 
   expect(await slash($, "status")).toBe("breadcrumbs is on here (default)");
   expect(await slash($, "off")).toBe("Turned off for /repo. breadcrumbs is off here (project setting).");
@@ -277,7 +530,7 @@ test("/breadcrumbs off turns it off for this project only", async ($, on) => {
 });
 
 test("a project setting outranks the global one", async ($, on) => {
-  world(on, "", { "enabled:project:/repo": true });
+  world(on, { store: { "enabled:project:/repo": true } });
 
   expect(await slash($, "off --global")).toBe(
     "Turned off globally. breadcrumbs is on here (project setting); this project's own setting still applies.",
@@ -286,18 +539,7 @@ test("a project setting outranks the global one", async ($, on) => {
 });
 
 test("an unknown action prints the usage", async ($, on) => {
-  world(on, "");
+  world(on);
 
   expect(await slash($, "maybe")).toContain("Usage: /breadcrumbs");
-});
-
-test("a turn is not logged while breadcrumbs is off", async ($, on) => {
-  const clock = mock.clock(on);
-  const w = world(on, "STATUS: DONE\nTITLE: x\n- y", { "enabled:global": false });
-
-  await $.turn.complete(answer);
-  await clock.advance(10);
-
-  expect(w.files.size).toBe(0);
-  expect(w.compactions).toEqual([]);
 });
