@@ -192,3 +192,10 @@ test("ledger paths and task-done calls are found in a serialized call", async ()
   const found = taskDoneIn(ser(win));
   expect(workspaceScript(found?.script ?? "")).toBe("C:\\s\\subagent-driven-development/scripts/sdd-workspace");
 });
+
+test("relative ledger paths and paths after a newline are found", async () => {
+  expect(ledgerPathIn("cat repo/.superpowers/sdd/p/progress.md")).toBe("repo/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn("cat sub/dir/.superpowers/sdd/p/progress.md")).toBe("sub/dir/.superpowers/sdd/p/progress.md");
+  const command = "cat <<EOF" + "\nTask 1: complete\nEOF\n/repo/.superpowers/sdd/p/progress.md";
+  expect(ledgerPathIn(callText({ command }, { text: "" }))).toBe("/repo/.superpowers/sdd/p/progress.md");
+});

@@ -29,18 +29,20 @@ export const completedIn = (text: string): number[] => {
 };
 
 /** Undoes JSON string escaping of backslashes and quotes, so a serialized command reads as typed. */
-const unescapeJson = (text: string) => text.replace(/\\([\\"])/g, "$1");
+const unescapeJson = (text: string) => {
+  const json = text.startsWith('{"');
+  const whitespace: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
+  return text.replace(/\\([\\"nrt])/g, (m, c: string) => (c in whitespace ? (json ? (whitespace[c] ?? m) : m) : c));
+};
 
 /** The first `.superpowers/sdd/<dir>/progress.md` path in the text, with `/` for any slash and quotes dropped. A path with spaces needs quotes. */
 export const ledgerPathIn = (text: string): string | undefined => {
   const t = unescapeJson(text).replace(/\\+/g, "/");
-  const quoted = t.match(
-    /["']((?:(?:[A-Za-z]:\/|\/|~\/|\.\.?\/)[^"']*?)?\.superpowers\/sdd\/[^/"']+\/progress\.md)["']/,
-  );
-  if (quoted) return quoted[1];
-  return t.match(
-    /(?:^|[\s"'=>])((?:(?:[A-Za-z]:\/|\/|~\/|\.\.?\/)[^\s"'<>=]*?)?\.superpowers\/sdd\/[^/\s"']+\/progress\.md)(?![\w.-])/,
-  )?.[1];
+  const start = /(?:\/|[\w.~][^\s"'<>=/]*\/)/.source;
+  const quoted = new RegExp(String.raw`["']((?:${start}[^"']*?)?\.superpowers/sdd/[^/"']+/progress\.md)["']`).exec(t);
+  if (quoted) return quoted[1] ?? undefined;
+  const bare = String.raw`(?:^|[\s"'=>])((?:${start}[^\s"'<>=]*?)?\.superpowers/sdd/[^/\s"']+/progress\.md)(?![\w.-])`;
+  return new RegExp(bare).exec(t)?.[1];
 };
 
 /** The script and plan of a `<path>task-done <plan> <N> ...` call, unquoted. */
