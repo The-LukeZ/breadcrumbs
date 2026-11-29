@@ -3,6 +3,61 @@ import type { Register, EngineInterface } from "claude-code";
 /** Automatic continuations in a row; only a person's own prompt starts the count again. */
 export const MAX_CONTINUATIONS = 25;
 
+/** The skills that run a plan task by task (`Skill` tool, `skill` argument). */
+export const PLAN_SKILLS: ReadonlySet<string> = new Set([
+  "superpowers:executing-plans",
+  "superpowers:subagent-driven-development",
+]);
+
+/** Keys the engine adds to a tool's input that are not the tool's own arguments. */
+const RESERVED_KEYS = new Set(["tool", "tool_use_id", "agentId", "requestMeta", "consent"]);
+
+/** A tool call as text to scan: its own arguments as JSON, a newline, then its output. */
+export const callText = (input: Record<string, unknown>, result: { result?: unknown; text?: string }): string => {
+  const args = Object.fromEntries(Object.entries(input).filter(([k]) => !RESERVED_KEYS.has(k)));
+  return `${JSON.stringify(args)}\n${result.text ?? JSON.stringify(result.result)}`;
+};
+
+/** Every N in `Task N: complete`, once each, in order. */
+export const completedIn = (text: string): number[] => {
+  const found: number[] = [];
+  for (const m of text.matchAll(/\bTask (\d+): complete\b/g)) {
+    const n = Number(m[1]);
+    if (!found.includes(n)) found.push(n);
+  }
+  return found;
+};
+
+/** The first `.superpowers/sdd/<dir>/progress.md` path in the text, with `/` for either slash and quotes dropped. */
+export const ledgerPathIn = (text: string): string | undefined =>
+  text.replace(/\\+/g, "/").match(/(?<=^|[\s"'=>])[^\s"']*\.superpowers\/sdd\/[^/\s"']+\/progress\.md/)?.[0];
+
+/** The script and plan of a `<path>task-done <plan> <N> ...` call, unquoted. */
+export const taskDoneIn = (text: string): { script: string; plan: string } | undefined => {
+  const m = text.match(
+    /(?:"([^"]*[/\\]task-done)"|'([^']*[/\\]task-done)'|([^\s"']*[/\\]task-done))\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))/,
+  );
+  if (!m) return undefined;
+  return { script: m[1] ?? m[2] ?? m[3] ?? "", plan: m[4] ?? m[5] ?? m[6] ?? "" };
+};
+
+/** The sdd-workspace script that sits beside a task-done script's skill. */
+export const workspaceScript = (taskDone: string): string =>
+  taskDone.replace(/executing-plans[/\\]scripts[/\\]task-done$/, "subagent-driven-development/scripts/sdd-workspace");
+
+/** The plan path in a ledger's first line, `# SDD ledger \u2014 plan: <path>`. */
+export const ledgerPlan = (ledger: string): string | undefined =>
+  ledger.match(/^# SDD ledger \u2014 plan: (.+?)\s*$/m)?.[1];
+
+/** Whether the ledger has a line `Task <n>: complete`. */
+export const ledgerHas = (ledger: string, n: number): boolean => new RegExp(`^Task ${n}: complete`, "m").test(ledger);
+
+/** The highest N among a plan's `### Task N:` headings. */
+export const lastTask = (plan: string): number | undefined => {
+  const ns = [...plan.matchAll(/^### Task (\d+):/gm)].map((m) => Number(m[1]));
+  return ns.length ? Math.max(...ns) : undefined;
+};
+
 /** State one registration shares across its hooks. */
 type State = {
   /** Bumped at every session end: work queued before it is for a conversation that is gone. */

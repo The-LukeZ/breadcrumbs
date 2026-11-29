@@ -1,7 +1,17 @@
 import { expect, mock, test } from "claude-code/testing";
 import type { On } from "claude-code";
 import type { Engine } from "claude-code/testing";
-import { normRoot } from "./register";
+import {
+  callText,
+  completedIn,
+  lastTask,
+  ledgerHas,
+  ledgerPathIn,
+  ledgerPlan,
+  normRoot,
+  taskDoneIn,
+  workspaceScript,
+} from "./register";
 
 const ROOT = "/repo";
 const SID = "s1";
@@ -110,4 +120,50 @@ test("an unknown action prints the usage", async ($, on) => {
   world(on);
 
   expect(await slash($, "maybe")).toContain("Usage: /breadcrumbs");
+});
+
+test("completion lines are found in commands and in task-done output", async () => {
+  expect(completedIn('echo "Task 3: complete (commits a..b, review clean)" >> x')).toEqual([3]);
+  expect(completedIn("ledger: Task 12: complete (commits a..b, tests: bun test -> pass)")).toEqual([12]);
+  expect(completedIn("SubTask 4: complete")).toEqual([]);
+  expect(completedIn("Task 2: completed? Task 2: complete")).toEqual([2]);
+});
+
+test("a ledger path is found in POSIX, Windows and JSON-escaped spellings", async () => {
+  expect(ledgerPathIn("cat >> /repo/.superpowers/sdd/p/progress.md")).toBe("/repo/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn('Add-Content "C:\\\\r\\\\.superpowers\\\\sdd\\\\p\\\\progress.md"')).toBe(
+    "C:/r/.superpowers/sdd/p/progress.md",
+  );
+  expect(ledgerPathIn('{"file_path":"C:/r/.superpowers/sdd/p/progress.md"}')).toBe(
+    "C:/r/.superpowers/sdd/p/progress.md",
+  );
+  expect(ledgerPathIn("cat /repo/.superpowers/sdd/p/brief-3.md")).toBeUndefined();
+});
+
+test("task-done gives its script and plan, quoted or not", async () => {
+  expect(taskDoneIn("/s/executing-plans/scripts/task-done docs/plan.md 3 abc -- bun test")).toEqual({
+    script: "/s/executing-plans/scripts/task-done",
+    plan: "docs/plan.md",
+  });
+  expect(taskDoneIn('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3 abc -- x')?.plan).toBe(
+    "docs/my plan.md",
+  );
+  expect(taskDoneIn("/s/executing-plans/scripts/task-done-x docs/plan.md 3")).toBeUndefined();
+  expect(workspaceScript("C:\\s\\executing-plans\\scripts\\task-done")).toBe(
+    "C:\\s\\subagent-driven-development/scripts/sdd-workspace",
+  );
+});
+
+test("ledgers and plans give their plan path, tasks and last task", async () => {
+  const ledger = "# SDD ledger \u2014 plan: docs/plan.md\nTask 1: complete (x)\nTask 2: complete (y)\n";
+  expect(ledgerPlan(ledger)).toBe("docs/plan.md");
+  expect(ledgerHas(ledger, 2)).toBe(true);
+  expect(ledgerHas(ledger, 3)).toBe(false);
+  expect(lastTask("# P\n### Task 1: A\n### Task 7: B\n### Task 3: C\n")).toBe(7);
+  expect(lastTask("# P\n")).toBeUndefined();
+});
+
+test("callText leaves out the reserved keys and reads the core text", async () => {
+  const t = callText({ tool: "Bash", tool_use_id: "u", command: "ls" }, { result: {}, text: "out" });
+  expect(t).toBe('{"command":"ls"}\nout');
 });
