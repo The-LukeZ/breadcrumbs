@@ -1,7 +1,7 @@
 {
   "name": "breadcrumbs",
   "version": "0.1.0",
-  "description": "Logs a progress entry to .claude/breadcrumbs/PROGRESS.md after each turn and clears the context down to that log when a task is done.",
+  "description": "Clears the context between the tasks of a superpowers plan run once it is large, and continues the run from the plan's ledger.",
   "author": { "name": "The-LukeZ" },
   "license": "MIT"
 }

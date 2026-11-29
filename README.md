@@ -2,13 +2,21 @@
 
 A Claude Code mod that keeps a superpowers plan run going across context clears.
 
-Running a plan with `superpowers:subagent-driven-development` or `superpowers:executing-plans` can fill the context long before the plan is done. Each finished task is already written to a ledger (`.superpowers/sdd/<plan>/progress.md`), so everything needed to go on is on disk. breadcrumbs clears the context between tasks and tells the model to pick up from the ledger. It writes no log files of its own.
+Running a plan with `superpowers:subagent-driven-development` or `superpowers:executing-plans` can fill the context long before the plan is done. Each finished task is already written to a ledger (`.superpowers/sdd/<plan>/progress.md`), so everything needed to go on is on disk. breadcrumbs clears the context between tasks and tells the model to pick up from the ledger. It writes no files: it only reads the ledger and the plan.
 
 ## What a plan run is
 
 A plan run starts when the model calls the `Skill` tool for one of those two skills, or you type the skill as a slash command. A new call replaces the run. A run ends when the session ends or when its ledger disappears (the skill deletes its workspace after the final review).
 
-breadcrumbs finds the ledger from the tool calls themselves: a path ending in `.superpowers/sdd/<dir>/progress.md`. For `task-done` calls it asks `sdd-workspace` for the path instead, and otherwise it keeps the last ledger it saw. Relative paths are read against the project root.
+breadcrumbs finds the ledger from the main thread's tool calls themselves, in this order:
+
+1. A path ending in `.superpowers/sdd/<dir>/progress.md` named in the call. A named path always wins. For `Edit`, `Write`, `MultiEdit` and `NotebookEdit` the file path argument is read whole, so a path with spaces needs no quotes there; elsewhere it does.
+2. Otherwise `progress.md` in the plan workspace: the last `.superpowers/sdd/<dir>` path any call of the run named in its arguments or output, such as the folder `sdd-workspace` prints or the brief path `task-start` prints. This is how `superpowers:executing-plans` is followed, whose `task-done` output names no path.
+3. Otherwise nothing arms.
+
+Once the run has its ledger, it keeps it: a call that names another ledger, a ledger whose first line names a different plan, or another workspace is ignored.
+
+Relative paths are read against the project root. On Windows a Git Bash path like `/c/Users/...` is read as `C:/Users/...`.
 
 ## When it clears
 
@@ -25,7 +33,8 @@ Below 100,000 tokens nothing happens. `/compact` and automatic compaction are le
 
 - You send a prompt, at the terminal or through Remote Control: the clear is dropped, and a prompt typed into the armed turn also lets tool calls through again.
 - You press Esc on the armed turn: the clear is dropped.
-- Another hook vetoes the compaction (a toast says so): the clear is dropped.
+- Another hook vetoes the compaction (a toast says so): the clear is dropped, not tried again; the next ledgered task arms anew.
+- A clear held by a running subagent is dropped when a later turn makes a main-thread tool call, so it never lands in the middle of the next task; the next ledgered task arms anew. A turn that only answers (say, the subagent's notification) keeps it held.
 - The compaction is rejected because a turn is running: the clear stays armed for the next turn end.
 - 25 continuations in a row ran without a prompt from you (a toast says so; any prompt starts the count again).
 - The session ends, the ledger vanishes, or breadcrumbs is off.
@@ -74,7 +83,7 @@ Uses [bun](https://bun.sh) for dev tooling. The mod itself has no runtime depend
 
 ```
 bun install
-bun run check        # validate + test
+bun run check        # format:check + validate + test
 bun run typecheck    # needs .claude-plugin/types/, which Claude Code writes the first time it loads the mod from this folder
 claude --plugin-dir ./path/to/breadcrumbs
 ```
