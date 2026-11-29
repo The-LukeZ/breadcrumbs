@@ -67,6 +67,13 @@ export const lastTask = (plan: string): number | undefined => {
   return ns.length ? Math.max(...ns) : undefined;
 };
 
+/** Context tokens from which a ledgered task arms a clear. */
+export const THRESHOLD = 100_000;
+
+/** The note on the result that carried the ledger line, and the text every further call of that turn is denied with. */
+export const endTurnNote = (n: number, tokens: number): string =>
+  `breadcrumbs: Task ${n} is in the ledger and the context holds ${tokens} tokens. End your turn now. Breadcrumbs will clear the context and continue the plan from the ledger.`;
+
 /** State one registration shares across its hooks. */
 type State = {
   /** Bumped at every session end: work queued before it is for a conversation that is gone. */
@@ -81,6 +88,20 @@ type State = {
   isRunning: boolean;
   /** Continuations submitted since the person's last own prompt. */
   continuations: number;
+  /** The plan run: its skill, and what was seen of its ledger. A new skill call replaces it. */
+  run?: { skill: string; ledger?: string; plan?: string; lastTask?: number; done: Set<number> };
+  /** A clear armed by a ledgered task: the turn must end, then the context is cleared. */
+  armed?: {
+    turnId?: string;
+    task: number;
+    /** The context size when it was armed, for the deny text. */
+    tokens: number;
+    isFinal: boolean;
+    gen: number;
+    sessionId: string;
+    isReady: boolean;
+    isCancelled: boolean;
+  };
 };
 
 export const enqueue = (st: State, job: () => Promise<void>) => {
@@ -142,6 +163,69 @@ export const runCommand = async ($: EngineInterface, args: string): Promise<stri
   return `${did}. ${now}${shadowed}.`;
 };
 
+/** The text of a file, or undefined when it cannot be read. */
+const tryRead = async ($: EngineInterface, path: string): Promise<string | undefined> => {
+  try {
+    return (await $.fs.exists(path)) ? await $.fs.read(path) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The ledger a call wrote: the path it names, else the one `sdd-workspace` gives for its `task-done` plan, else the last seen. Never throws. */
+export const findLedger = async (
+  $: EngineInterface,
+  st: State,
+  text: string,
+  cwd: string,
+): Promise<string | undefined> => {
+  const named = ledgerPathIn(text);
+  if (named) return named;
+  const done = taskDoneIn(text);
+  if (done) {
+    try {
+      const r = await $.process.run(["bash", workspaceScript(done.script), done.plan], { cwd });
+      if (r.exitCode === 0 && r.stdout.trim()) return `${r.stdout.trim()}/progress.md`;
+    } catch {
+      // fall through to the last ledger seen
+    }
+  }
+  return st.run?.ledger;
+};
+
+/** Reads a call's text for completed tasks the ledger confirms; arms the clear when the context is large and returns the note. */
+export const onLedgerCall = async ($: EngineInterface, st: State, text: string): Promise<string | undefined> => {
+  const run = st.run;
+  if (!run) return undefined;
+  const found = completedIn(text).filter((n) => !run.done.has(n));
+  if (!found.length) return undefined;
+  const ledgerPath = await findLedger($, st, text, await $.session.root());
+  if (!ledgerPath) return undefined;
+  const ledger = await tryRead($, ledgerPath);
+  if (ledger === undefined) return undefined;
+  const confirmed = found.filter((n) => ledgerHas(ledger, n));
+  if (!confirmed.length) return undefined;
+  for (const n of confirmed) run.done.add(n);
+  run.ledger = ledgerPath;
+  run.plan = ledgerPlan(ledger) ?? run.plan;
+  const planText = run.plan === undefined ? undefined : await tryRead($, run.plan);
+  if (planText !== undefined) run.lastTask = lastTask(planText);
+  const n = Math.max(...confirmed);
+  const tokens = (await $.session.usage()).context.tokens ?? 0;
+  if (tokens < THRESHOLD) return undefined;
+  st.armed = {
+    turnId: st.turnId,
+    task: n,
+    tokens,
+    isFinal: run.lastTask !== undefined && n >= run.lastTask,
+    gen: st.generation,
+    sessionId: await $.session.id(),
+    isReady: false,
+    isCancelled: false,
+  };
+  return endTurnNote(n, tokens);
+};
+
 export const register: Register = (on) => {
   const st: State = {
     generation: 0,
@@ -167,8 +251,25 @@ export const register: Register = (on) => {
   on("prompt.submit", async (_, e, next) => {
     // Only the person's own prompts (terminal or Remote Control) start the continuation count again.
     const kind = e.origin.kind;
+    if (e.command !== undefined && PLAN_SKILLS.has(e.command.name)) {
+      st.run = { skill: e.command.name, done: new Set() };
+    }
     if (e.command === undefined && (kind === "composer" || kind === "bridge")) st.continuations = 0;
     return next(e);
+  });
+
+  on("tool.call", async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e);
+    const a = st.armed;
+    if (a && !a.isReady && !a.isCancelled && a.turnId === st.turnId) {
+      return { deny: endTurnNote(a.task, a.tokens) };
+    }
+    if (e.tool === "Skill" && PLAN_SKILLS.has(e.skill)) st.run = { skill: e.skill, done: new Set() };
+    const result = await next(e);
+    if (!st.run || result.deny !== undefined || !st.isInteractive) return result;
+    if (!(await resolveEnabled($)).isEnabled) return result;
+    const note = await onLedgerCall($, st, callText(e, result));
+    return note ? { ...result, context: [...(result.context ?? []), note] } : result;
   });
 
   on("turn.start", async (_, e, next) => {

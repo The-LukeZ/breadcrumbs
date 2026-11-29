@@ -2,8 +2,10 @@ import { expect, mock, test } from "claude-code/testing";
 import type { On } from "claude-code";
 import type { Engine } from "claude-code/testing";
 import {
+  THRESHOLD,
   callText,
   completedIn,
+  endTurnNote,
   lastTask,
   ledgerHas,
   ledgerPathIn,
@@ -20,6 +22,12 @@ const norm = (p: string) => p.replace(/\\/g, "/").replace(/^[A-Za-z]:/, "");
 
 type World = {
   store?: Record<string, unknown>;
+  /** What the context holds, as `$.session.usage()` reports it. */
+  tokens?: number;
+  /** What `sdd-workspace` prints. */
+  workspace?: string;
+  /** How process.run behaves: exits 1 for `sdd-workspace`, or rejects. */
+  run?: "fail" | "ok" | "reject";
 };
 
 /** The engine beneath the plugin: files in memory, recorded calls. */
@@ -27,6 +35,9 @@ const world = (on: On, opts: World = {}) => {
   mock.store(on, opts.store ?? {});
   const files = new Map<string, string>();
   const compactions: (string | undefined)[] = [];
+  const runs: (readonly string[])[] = [];
+  /** What the base Bash call prints. */
+  const out = { text: "" };
 
   on("session.root", () => ({ value: ROOT }));
   on("session.id", () => ({ value: SID }));
@@ -55,7 +66,23 @@ const world = (on: On, opts: World = {}) => {
   on("ui.status", () => ({ value: undefined }));
   on("ui.toast", () => ({ value: undefined }));
   // every other tool answers plainly
-  on("tool.call", () => ({ result: "ok" }) as never);
+  on("tool.call", () => ({ result: {}, text: out.text }) as never);
+  on(
+    "session.usage",
+    () =>
+      ({
+        value: { startedAt: 0, context: { tokens: opts.tokens ?? 150_000, window: 200_000 }, rateLimits: [] },
+      }) as never,
+  );
+  on("process.run", (_, e) => {
+    runs.push(e.argv);
+    if (opts.run === "reject") throw new Error("spawn failed");
+    const isWorkspace = e.argv.some((a) => a.includes("sdd-workspace"));
+    if (!isWorkspace || opts.run === "fail" || opts.workspace === undefined) {
+      return { value: { exitCode: 1, stdout: "", stderr: "no" } } as never;
+    }
+    return { value: { exitCode: 0, stdout: `${opts.workspace}\n`, stderr: "" } } as never;
+  });
   // the plugin's own continuations; a test's prompts pass through as typed
   const submits: string[] = [];
   on("prompt.submit", (_, e) => {
@@ -63,7 +90,7 @@ const world = (on: On, opts: World = {}) => {
     return { text: e.text };
   });
 
-  return { files, compactions, submits };
+  return { files, compactions, submits, runs, out };
 };
 
 const answer = { answer: "ok", durationMs: 1, isAborted: false, turnId: "t1", reason: "answer" } as const;
@@ -200,4 +227,191 @@ test("ledger paths and task-done calls are found in a tool call's raw text", asy
   const found = taskDoneIn(call('& "' + script + '" docs\\plan.md 3 abc -- x'));
   expect(found).toEqual({ script, plan: "docs\\plan.md" });
   expect(workspaceScript(found?.script ?? "")).toBe("C:\\s\\subagent-driven-development/scripts/sdd-workspace");
+});
+
+// ---- plan runs: detection and arming
+
+const LEDGER = "/repo/.superpowers/sdd/p/progress.md";
+const PLAN = "/repo/docs/p.md";
+const HEAD = "# SDD ledger \u2014 plan: /repo/docs/p.md\n";
+const SDD = "superpowers:subagent-driven-development";
+
+/** A world with the plan and a ledger holding the given lines. */
+const planWorld = (on: On, opts: World = {}, lines = "Task 1: complete (x)\n") => {
+  const w = world(on, opts);
+  w.files.set(PLAN, "# P\n### Task 1: a\n### Task 2: b\n### Task 3: c\n");
+  w.files.set(LEDGER, HEAD + lines);
+  return w;
+};
+
+const plan = ($: Engine, skill = "superpowers:executing-plans") => $.tool.call({ tool: "Skill", skill } as never);
+
+const bash = ($: Engine, w: { out: { text: string } }, command: string, text = "", agentId?: string) => {
+  w.out.text = text;
+  return $.tool.call({ tool: "Bash", command, ...(agentId ? { agentId } : {}) } as never);
+};
+
+const append = (n: number) => `echo "Task ${n}: complete (x)" >> ${LEDGER}`;
+
+test("an SDD append at 150k arms the clear and the result carries the note", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, append(1));
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+  expect(endTurnNote(1, 150_000)).toBe(
+    "breadcrumbs: Task 1 is in the ledger and the context holds 150000 tokens. End your turn now. Breadcrumbs will clear the context and continue the plan from the ledger.",
+  );
+});
+
+test("every later main tool call in the armed turn is denied with the note", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  const r = await $.tool.call({ tool: "Read", file_path: "a.ts" } as never);
+  expect(r.deny).toBe(endTurnNote(1, 150_000));
+  const sub = await $.tool.call({ tool: "Read", file_path: "a.ts", agentId: "a1" } as never);
+  expect(sub.deny).toBeUndefined();
+});
+
+test("below 100,000 tokens a ledger line arms nothing", async ($, on) => {
+  const w = planWorld(on, { tokens: THRESHOLD - 1 });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, append(1));
+  expect(r.context).toBeUndefined();
+  expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
+});
+
+test("exactly 100,000 tokens arms the clear", async ($, on) => {
+  const w = planWorld(on, { tokens: THRESHOLD });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect((await bash($, w, append(1))).context).toEqual([endTurnNote(1, 100_000)]);
+});
+
+test("without a plan run a ledger line does nothing", async ($, on) => {
+  const w = planWorld(on);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, append(1));
+  expect(r.context).toBeUndefined();
+  expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
+});
+
+test("a plan run started by the slash command counts too", async ($, on) => {
+  const w = planWorld(on);
+  await $.prompt.submit({
+    text: "/superpowers:executing-plans",
+    origin: { kind: "composer" },
+    command: { name: "superpowers:executing-plans", args: "" },
+  } as never);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect((await bash($, w, append(1))).context).toEqual([endTurnNote(1, 150_000)]);
+});
+
+test("a line the ledger does not hold does not arm", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, append(2));
+  expect(r.context).toBeUndefined();
+});
+
+test("task-done output finds the ledger through sdd-workspace", async ($, on) => {
+  const w = planWorld(on, { workspace: "/repo/.superpowers/sdd/p" });
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash(
+    $,
+    w,
+    "/s/executing-plans/scripts/task-done /repo/docs/p.md 1 abc -- bun test",
+    "ledger: Task 1: complete (...)",
+  );
+  expect(w.runs).toEqual([["bash", "/s/subagent-driven-development/scripts/sdd-workspace", "/repo/docs/p.md"]]);
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+});
+
+test("a quoted plan path reaches sdd-workspace unquoted", async ($, on) => {
+  const w = planWorld(on, { workspace: "/repo/.superpowers/sdd/p" });
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash(
+    $,
+    w,
+    '"/s/executing-plans/scripts/task-done" "/repo/my plan.md" 1 abc -- x',
+    "ledger: Task 1: complete (...)",
+  );
+  expect(w.runs[0]?.[2]).toBe("/repo/my plan.md");
+});
+
+test("a failing sdd-workspace falls back to the last ledger seen", async ($, on) => {
+  const w = planWorld(on, { run: "fail" }, "Task 1: complete (x)\nTask 2: complete (y)\n");
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  await $.turn.start({ text: "next", turnId: "t2" });
+  const r = await bash(
+    $,
+    w,
+    "/s/executing-plans/scripts/task-done /repo/docs/p.md 2 abc -- x",
+    "ledger: Task 2: complete (...)",
+  );
+  expect(r.context).toEqual([endTurnNote(2, 150_000)]);
+});
+
+test("a failing sdd-workspace with no ledger seen arms nothing", async ($, on) => {
+  const w = planWorld(on, { run: "reject" });
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash(
+    $,
+    w,
+    "/s/executing-plans/scripts/task-done /repo/docs/p.md 1 abc -- x",
+    "ledger: Task 1: complete (...)",
+  );
+  expect(r.context).toBeUndefined();
+  expect(r.deny).toBeUndefined();
+});
+
+test("a Windows ledger path in a PowerShell command is read", async ($, on) => {
+  const w = planWorld(on);
+  await plan($);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, 'Add-Content "C:\\repo\\.superpowers\\sdd\\p\\progress.md" "Task 1: complete (x)"');
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+});
+
+test("the same task line twice arms once", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  await $.turn.start({ text: "again", turnId: "t2" });
+  const r = await bash($, w, append(1));
+  expect(r.context).toBeUndefined();
+});
+
+test("off, -p and subagents arm nothing", async ($, on) => {
+  const off = planWorld(on, { store: { "enabled:global": false } });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect((await bash($, off, append(1))).context).toBeUndefined();
+  expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
+});
+
+test("-p arms nothing", async ($, on) => {
+  const w = planWorld(on);
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: false });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect((await bash($, w, append(1))).context).toBeUndefined();
+});
+
+test("a subagent's ledger line arms nothing", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect((await bash($, w, append(1), "", "a1")).context).toBeUndefined();
+  expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
 });
