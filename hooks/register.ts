@@ -165,7 +165,7 @@ export const resolveEnabled = async ($: EngineInterface): Promise<{ isEnabled: b
 const USAGE = "Usage: /breadcrumbs [on|off|reset|status] [--global]";
 
 /** Runs `/breadcrumbs <args>` and returns the line it prints. */
-export const runCommand = async ($: EngineInterface, args: string): Promise<string> => {
+export const runCommand = async ($: EngineInterface, args: string, run?: State["run"]): Promise<string> => {
   const words = args.trim().split(/\s+/).filter(Boolean);
   const isGlobal = words.includes("--global") || words.includes("-g");
   const action = words.find((w) => !w.startsWith("-")) ?? "status";
@@ -184,7 +184,11 @@ export const runCommand = async ($: EngineInterface, args: string): Promise<stri
 
   const { isEnabled, source } = await resolveEnabled($);
   const now = `breadcrumbs is ${isEnabled ? "on" : "off"} here (${source === "default" ? "default" : `${source} setting`})`;
-  if (action === "status") return now;
+  if (action === "status") {
+    const last = run?.done.size ? String(Math.max(...run.done)) : "none";
+    const part = run ? `Plan run: ${run.skill}, plan ${run.plan ?? "unknown"}, last task ${last}.` : "No plan run.";
+    return `${now}. ${part} Clears plan runs at ${THRESHOLD} tokens.`;
+  }
   const did = action === "reset" ? `Cleared the setting ${scope}` : `Turned ${action} ${scope}`;
   // a project setting outranks the global one: say so when it hides this change
   const shadowed = isGlobal && source === "project" ? "; this project's own setting still applies" : "";
@@ -334,7 +338,7 @@ export const register: Register = (on) => {
     return next(e);
   });
 
-  on("command.run", { command: "breadcrumbs" }, async ($, e) => ({ text: await runCommand($, e.args) }));
+  on("command.run", { command: "breadcrumbs" }, async ($, e) => ({ text: await runCommand($, e.args, st.run) }));
 
   on("prompt.submit", async (_, e, next) => {
     // Only the person's own prompts (terminal or Remote Control) start the continuation count again.

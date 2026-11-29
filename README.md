@@ -1,38 +1,38 @@
 # breadcrumbs
 
-A Claude Code mod that works like a better autocompact.
+A Claude Code mod that keeps a superpowers plan run going across context clears.
 
-After every answered turn that did not [checkpoint](#checkpoints-long-requests-in-parts), breadcrumbs asks the model (a fork of the session, so it reads the prompt cache) to write a short progress entry and to judge whether the task is finished. The entry is appended to `.claude/breadcrumbs/PROGRESS.md` in the project root. When the model says the task is done, the conversation is cleared and replaced by the contents of `PROGRESS.md`, so the next task starts with an almost empty context that still knows what happened before.
+Running a plan with `superpowers:subagent-driven-development` or `superpowers:executing-plans` can fill the context long before the plan is done. Each finished task is already written to a ledger (`.superpowers/sdd/<plan>/progress.md`), so everything needed to go on is on disk. breadcrumbs clears the context between tasks and tells the model to pick up from the ledger. It writes no log files of its own.
 
-Each `PROGRESS.md` records which session wrote it. When the session ends through `/clear` or by exiting (`/exit`, ctrl+c, ctrl+d), the file is renamed to `PROGRESS.<YYYYMMDD-HHMMSS>.md`. A session that ended any other way (a resume, a closed terminal) leaves its log in place, and the next session archives it before writing its first entry. Either way, each session starts a fresh log. The newest 20 archives are kept; older ones are deleted when a session starts.
+## What a plan run is
 
-The mod writes a `.gitignore` containing `*` into `.claude/breadcrumbs/`, so the logs stay out of git. Edit that file if you want them tracked; the mod creates it when it is missing.
+A plan run starts when the model calls the `Skill` tool for one of those two skills, or you type the skill as a slash command. A new call replaces the run. A run ends when the session ends or when its ledger disappears (the skill deletes its workspace after the final review).
 
-## Checkpoints: long requests in parts
+breadcrumbs finds the ledger from the tool calls themselves: a path ending in `.superpowers/sdd/<dir>/progress.md`. For `task-done` calls it asks `sdd-workspace` for the path instead, and otherwise it keeps the last ledger it saw. Relative paths are read against the project root.
 
-One big prompt ("read PLAN.md and implement it") runs as one long turn, and breadcrumbs only acts when a turn ends. So breadcrumbs gives the model a `Checkpoint` tool. The model calls it when it has finished a self-contained part of your request (a feature, a module, a fix with its tests) and is about to start the next one, or when the whole request is done. What a part is, the model judges from the work itself; you need no special prompt or plan format.
+## When it clears
 
-Models tend to forget a tool's description deep into a long turn, so breadcrumbs reminds it in two ways, both attached after a tool result on the main thread:
+1. A tool call mentions a line `Task N: complete`, and the ledger really has that line. The ledger is the proof; the model's words alone arm nothing.
+2. The context holds 100,000 tokens or more. This applies to the last task too.
+3. breadcrumbs adds a note to that tool result and refuses every further main-thread tool call in the turn, so the model ends its turn.
+4. When the turn ends with an answer, breadcrumbs waits while any subagent is pending, running or waiting (an idle one does not hold it), then runs Claude Code's own compaction.
 
-- every 8th tool call since the last checkpoint: call `Checkpoint` if a part is finished, otherwise carry on;
-- right after the model writes that something is done ("done", "compiles", "tests pass", "next:", ...) and keeps calling tools: call `Checkpoint` now instead of starting the next part.
+The summary is a few fixed lines: the skill, the plan, the ledger, the last completed task, and "read the ledger and `git log`, then continue with the next task" (after the last task: run the skill's final review). Then breadcrumbs sends a prompt that says the same. It does not invoke the skill again, because Claude Code re-attaches invoked skills after compaction.
 
-Short requests rarely see either.
+Below 100,000 tokens nothing happens. `/compact` and automatic compaction are left alone.
 
-A checkpoint call carries the entry: a title, a summary, `part` or `done`, and for `part` what comes next. breadcrumbs appends it to `PROGRESS.md` straight away, with no fork call. The model then ends its turn, and breadcrumbs:
+## When it stops
 
-1. clears the context to the log, with your original request pinned word for word above it, and
-2. for `part`, sends a prompt of its own that starts the next part (`Continue with the next part: ...`).
+- You send a prompt, at the terminal or through Remote Control: the clear is dropped, and a prompt typed into the armed turn also lets tool calls through again.
+- You press Esc on the armed turn: the clear is dropped.
+- Another hook vetoes the compaction (a toast says so): the clear is dropped.
+- The compaction is rejected because a turn is running: the clear stays armed for the next turn end.
+- 25 continuations in a row ran without a prompt from you (a toast says so; any prompt starts the count again).
+- The session ends, the ledger vanishes, or breadcrumbs is off.
 
-The loop stops when:
+The on/off setting is keyed by the project root, so after `/cd` or in a worktree it can differ.
 
-- the model checkpoints `done`: the context is cleared, nothing more is sent;
-- you send a prompt yourself, at the terminal or through Remote Control. One typed while the checkpoint turn still runs also keeps the context, so the model reads your message. Your prompt is pinned after the original one, so a correction or a "go on" never replaces what you first asked for;
-- 25 parts in a row have been continued without a prompt from you (a toast says so; send any prompt to go on);
-- the checkpoint turn was aborted or failed, or you press Esc on any turn while the next part waits: the entry stays, the context is kept;
-- breadcrumbs is turned off, or the session is cleared or ends.
-
-A background task finishing (a shell, an agent, a notification) only delays the clear and the next part until that turn ends; that turn gets its own entry, but only the checkpoint clears. Once a request is done (a `done` checkpoint or a finished task), your next prompt starts a new pinned request. Subagents can't checkpoint; their logging is unchanged. The tool is not offered in `-p` runs or while breadcrumbs is off. Turning breadcrumbs on mid-session may only offer the tool after the next compaction, since a conversation keeps the tools it started with until then.
+Not covered: other sessions, and subagents (their ledger lines arm nothing). `-p` and SDK runs do nothing.
 
 ## Install
 
@@ -59,14 +59,14 @@ claude plugin install breadcrumbs@breadcrumbs --scope project   # per project
 ## Turn it on or off
 
 ```
-/breadcrumbs                 # show whether it runs here, and why
+/breadcrumbs                 # show whether it runs here, why, and the plan run (also: status)
 /breadcrumbs off             # off for this project
 /breadcrumbs on --global     # on for every project (also -g)
 /breadcrumbs reset           # drop this project's setting, fall back to global
 /breadcrumbs reset --global  # drop the global setting, fall back to on
 ```
 
-A project's own setting outranks the global one. With neither set, breadcrumbs is on. The settings live in the plugin's own store, not in your repo, and last across sessions. While off, turns are not logged and the context is never cleared; `/clear` still archives an existing `PROGRESS.md`.
+A project's own setting outranks the global one. With neither set, breadcrumbs is on. The settings live in the plugin's own store, not in your repo, and last across sessions. While off, nothing is armed and the context is never cleared.
 
 ## Develop
 
@@ -78,14 +78,3 @@ bun run check        # validate + test
 bun run typecheck    # needs .claude-plugin/types/, which Claude Code writes the first time it loads the mod from this folder
 claude --plugin-dir ./path/to/breadcrumbs
 ```
-
-## Behaviour notes
-
-- Aborted turns, errors and `-p` runs are not logged, except for a checkpoint the model wrote before the turn was aborted.
-- A turn that called `Checkpoint` makes no fork call: the model wrote its entry already.
-- Each subagent turn is logged without a model call: the files it changed, the commands it ran and the start of its report. The entry goes to the agent's own file, `.claude/breadcrumbs/agents/<sessionId>--<agentId>.md`. Once the agent is no longer running, the next main turn moves its entries into `PROGRESS.md`, ahead of the main entry. Logs left over are merged when the session ends, however it ends.
-- A resumed subagent keeps its id. breadcrumbs stores the last transcript row it logged for each agent, so the new entry is marked `(resumed)` and lists only what the new run did. Workflow agents and the engine's own background forks are not logged; forked skills are, since they are listed as agents.
-- If you send a new prompt before the clear runs, the context is kept and only the entry is logged. The same holds when you turn breadcrumbs off while an entry is being written. A `/clear` at that moment drops the entry, so it never lands in the new session's log.
-- Clearing runs Claude Code's own compaction, with instructions that make the summary the log. The newest 10 entries go in full and older ones as titles only, so the summary stays short; `PROGRESS.md` itself keeps everything. `/compact` and automatic compaction are left alone.
-- Two sessions working in the same project at the same time archive each other's log whenever they write. Entries never mix, but each session's log only holds its entries since the other one last wrote.
-- The on/off setting is keyed by the project root. After `/cd` or in a worktree, the root differs, and so does the setting.

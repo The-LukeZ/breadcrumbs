@@ -143,7 +143,9 @@ const slash = async ($: Engine, args: string) =>
 test("/breadcrumbs off turns it off for this project only", async ($, on) => {
   world(on);
 
-  expect(await slash($, "status")).toBe("breadcrumbs is on here (default)");
+  expect(await slash($, "status")).toBe(
+    "breadcrumbs is on here (default). No plan run. Clears plan runs at 100000 tokens.",
+  );
   expect(await slash($, "off")).toBe("Turned off for /repo. breadcrumbs is off here (project setting).");
   expect(await slash($, "reset")).toBe("Cleared the setting for /repo. breadcrumbs is on here (default).");
 });
@@ -161,6 +163,13 @@ test("an unknown action prints the usage", async ($, on) => {
   world(on);
 
   expect(await slash($, "maybe")).toContain("Usage: /breadcrumbs");
+});
+
+test("/breadcrumbs status without a plan run says so", async ($, on) => {
+  world(on);
+  const text = await slash($, "status");
+  expect(text).toContain("No plan run.");
+  expect(text).toContain("100000 tokens");
 });
 
 test("completion lines are found in commands and in task-done output", async () => {
@@ -275,6 +284,17 @@ test("an SDD append at 150k arms the clear and the result carries the note", asy
   expect(r.context).toEqual([endTurnNote(1, 150_000)]);
   expect(endTurnNote(1, 150_000)).toBe(
     "breadcrumbs: Task 1 is in the ledger and the context holds 150000 tokens. End your turn now. Breadcrumbs will clear the context and continue the plan from the ledger.",
+  );
+});
+
+test("/breadcrumbs status names the plan run and its last task", async ($, on) => {
+  const w = planWorld(on);
+  await plan($);
+  expect(await slash($, "status")).toContain("Plan run: superpowers:executing-plans, plan unknown, last task none.");
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await bash($, w, append(1));
+  expect(await slash($, "status")).toContain(
+    "Plan run: superpowers:executing-plans, plan /repo/docs/p.md, last task 1.",
   );
 });
 

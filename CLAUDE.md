@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Claude Code mod (plugin). All logic is in `hooks/register.ts`, loaded via `hooks/hooks.json`. No runtime dependencies; bun and prettier are dev tooling only. `README.md` describes user-facing behaviour in detail and must stay in sync with code changes.
+A Claude Code mod (plugin) that companions superpowers plan runs: it clears the context after a ledgered task once the context is large, and continues from the ledger. All logic is in `hooks/register.ts`, loaded via `hooks/hooks.json`. No runtime dependencies; bun and prettier are dev tooling only. `README.md` describes user-facing behaviour in detail and must stay in sync with code changes.
 
 ## Commands
 
@@ -24,30 +24,28 @@ Types (`EngineInterface`, `Register`, `AgentInfo`, `SessionMessage`) come from t
 
 ## Architecture
 
-`register(on)` wires these hooks, sharing one `State` object:
+`register(on)` wires these hooks, sharing one `State` object: `run` (skill, ledger, plan, `lastTask` = the plan's highest `### Task N:`, `done` = confirmed task numbers), `armed` (the pending clear), `generation`, `queue`, `isInteractive`, `turnId`, `isRunning`, `continuations`.
 
-- `session.start`: registers the `/breadcrumbs` command, queues `prune` (housekeeping of emptied agent logs, old archives beyond 20, stale resume anchors).
-- `turn.start`: counts main-thread turns (`mainTurns`), so a DONE from an older turn never compacts a newer one. Also sets `turnId` and `isRunning` for the main thread.
-- `tool.list`: adds the `Checkpoint` tool (`withCheckpoint`) while interactive and enabled. The test kit cannot raise `tool.list`, so tests cover `withCheckpoint` and the `tool.call` refusals.
-- `tool.call` (`Checkpoint`): refuses subagents, off, `-p` and bad input (`checkInput`); queues the entry (`checkpointEntry`) and sets `st.pending` for the current turn, the last call winning.
-- `tool.call` (every other tool, main thread): adds `DONE_REMINDER` as `context` when `st.saidDone` is set, else `REMINDER` on every `REMIND_EVERY` (8)th call since the last checkpoint (`st.callsSinceCheckpoint`), while the tool is offered. Either reminder restarts the count; a Checkpoint call, a person's prompt and session end reset both.
-- `turn.step` (main): reads text and tool chunks as they stream past, unchanged, and sets `st.saidDone` when `saysDone` (`DONE_WORDS` in the text, tool calls following, none of them Checkpoint).
-- `prompt.submit`: a person's own prompt (`origin.kind` `composer` or `bridge`, not a slash command) appends to `st.requests` (pinned via `pinnedRequest`, emptied on DONE and session end), resets `st.continuations`, marks `st.pending` cancelled (kept so its turn still skips the fork) and, when delivered into a running turn, sets `st.spokenTurn` so a later checkpoint from that turn is born cancelled. The plugin's own continuations reach this hook too, with origin `plugin`, and are ignored.
-- `turn.complete`: main thread clears `isRunning`. A turn that owns `st.pending` skips the fork: on `answer` and not cancelled the pending becomes ready, otherwise it is dropped. An aborted turn drops a ready pending (Esc stops the loop). Other turns queue `record` (log only, no DONE clear, while a ready pending waits) (fork model with `FORK_PROMPT`, `parseReply`, append to `PROGRESS.md`, on DONE call `$.session.compact` with `clearInstructions`). Subagent turns queue `recordAgent` (no model call; builds entry from transcript via `agentEntry`, writes to `agents/<sessionId>--<agentId>.md`). After any main turn, a ready `pending` queues `flushCheckpoint` (clear, then continuation for `part`).
-- `session.end`: bumps `generation`, merges all agent logs, archives `PROGRESS.md` only on `clear` / `prompt_input_exit`.
+- `session.start`: records `isInteractive`, registers the `/breadcrumbs` command.
+- `command.run` (`breadcrumbs`): `runCommand($, args, st.run)`; `status` prints on/off, the source, the plan run (or "No plan run.") and `THRESHOLD`.
+- `prompt.submit`: a slash command for a plan skill starts a run. A person's own prompt (`origin.kind` `composer` or `bridge`, not a command) resets `continuations` and marks `armed` cancelled. The plugin's own continuations arrive with origin `plugin` and are ignored.
+- `tool.call` (main thread only, subagents pass): while `armed` belongs to the current turn and is not ready, denies with `endTurnNote`. A `Skill` call for a plan skill starts a run. After `next`, when a run exists, the call is interactive and enabled, `onLedgerCall` scans `callText` (the call's string arguments, then its output) for `Task N: complete` lines, finds the ledger (`findLedger`: a `progress.md` path in the call, else `sdd-workspace` via `bash` in the session root for `task-done` calls, else the last ledger seen; relative paths resolve against the session root), confirms the line in the ledger, records `done`, and at `THRESHOLD` (100000) context tokens sets `armed` and adds `endTurnNote` to the result as `context`. `isFinal` is set when the task is the plan's last.
+- `turn.start`: main thread sets `turnId` and `isRunning`.
+- `turn.complete` (main): clears `isRunning`. The armed turn becomes ready on `answer` unless cancelled, otherwise `armed` is dropped; an aborted turn drops a ready `armed` (Esc). A run whose ledger no longer exists ends. A ready `armed` queues `flushClear`.
+- `flushClear`: waits while a turn runs or any subagent is `pending`, `running` or `waiting` (`LIVE`; idle does not hold). Compacts with `clearInstructions`; a rejected compaction keeps `armed` for the next turn end, a skip toasts and disarms. Then submits `continuationPrompt` (not re-invoking the skill: Claude Code re-attaches invoked skills after compaction), at most `MAX_CONTINUATIONS` (25) in a row.
+- `session.end`: bumps `generation`, resets `continuations`, drops `run` and `armed`.
 
 Key invariants:
 
-- All log writes go through `enqueue` (a serial promise queue). Keep it that way.
-- Detached work checks `gen === st.generation` and the session id (`isCurrent`) before writing; work queued before a session end or `/clear` must be dropped.
-- `PROGRESS.md` starts with a `<!-- breadcrumbs session <id> -->` header. `appendToLog` archives any log owned by a different session before writing.
-- Agent logs merge into `PROGRESS.md` only once the agent is not in a `LIVE` status. Merged logs are emptied, not deleted (no shell needed); `prune` deletes empty ones later.
-- Resumed agents: per-agent last-logged message uuid is stored under `seen:<sessionId>` in `$.store`, so only new rows are logged.
+- All detached work goes through `enqueue` (a serial promise queue). Keep it that way.
+- `flushClear` checks `gen === st.generation` and the session id (`isCurrent`) before and after compacting; work queued before a session end or `/clear` is dropped.
+- A clear needs a ledger line that is really in the ledger file; the model's words alone arm nothing.
+- Only a person's prompt cancels `armed`; other turns only delay it.
+- Hooks modules may pass `$` only to top-level functions (the loader checks this): keep helpers that take `$` outside `register`, including `runCommand`.
+- Nothing arms when `isInteractive` is false (`-p`, SDK) or breadcrumbs is off. Subagent tool calls never arm or deny.
 - Enabled setting lives in `$.store`: `enabled:project:<normRoot(root)>` outranks `enabled:global`; default on. `legacyKey` handles old un-normalised keys.
-- A continuation is only submitted by `flushCheckpoint`: after a clear that was not skipped, with no turn running, generation and session id checked, fewer than `MAX_CONTINUATIONS` (25) in a row. A compaction that rejects keeps `pending` for the next turn end. Only person prompts cancel it; other turns only delay it.
-- Hooks modules may pass `$` only to top-level functions (the loader checks this): keep helpers that take `$` outside `register`.
-- Nothing is logged when `isInteractive` is false (`-p`, SDK) or turn reason is not `answer`, except a checkpoint entry, which is written at the tool call.
+- breadcrumbs writes no files; the ledger and plan are only read.
 
 ## Tests
 
-`hooks/register.test.ts` builds an in-memory engine with `world(on, opts)` (fake fs, scripted fork reply, store, agent list, process.run behaviour, platform, compact result). Detached work is driven with `until(clock, predicate)`, which advances the mock clock. Paths from the engine are platform-shaped; tests normalise them with `norm`.
+`hooks/register.test.ts` builds an in-memory engine with `world(on, opts)` and returns `files` (fake fs), `compactions`, `submits` (the plugin's own continuations), `runs` (process.run argv), `out` (the text the base tool call returns, set by `bash()`) and `toasts`. Options: `store`, `agents`, `run` (`fail`, `ok`, `reject` for `sdd-workspace`), `compact` (`ok`, `skip`, `reject`), `tokens` (context size), `workspace` (what `sdd-workspace` prints), `usage`. `planWorld` adds a plan and a ledger. Helpers: `plan()` (a Skill call that starts a run), `bash()` (a Bash call with given output), `slash()` (runs `/breadcrumbs`), `until(clock, predicate)` (advances the mock clock for detached work), `norm` (engine paths are platform-shaped; tests normalise them).
