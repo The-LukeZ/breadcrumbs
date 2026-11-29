@@ -146,6 +146,8 @@ const world = (on: On, opts: World = {}) => {
     toasts.push(e.text);
     return { value: undefined };
   });
+  // every other tool answers plainly, beneath the plugin's tool.call hooks
+  on("tool.call", () => ({ result: "ok" }) as never);
   // the engine's own pool, beneath the plugin's tool.list hook
   on("tool.list", () => ({ value: [] }));
   // the plugin's own continuations; a test's prompts pass through as typed
@@ -704,6 +706,44 @@ test("Esc on a background turn stops the waiting checkpoint", async ($, on) => {
 
   expect(w.compactions).toEqual([]);
   expect(w.submits).toEqual([]);
+});
+
+const work = async ($: Engine, n: number, agentId?: string) => {
+  const contexts: (readonly string[] | undefined)[] = [];
+  for (let i = 0; i < n; i++)
+    contexts.push(
+      (await $.tool.call({ tool: "Read", file_path: `f${i}.ts`, ...(agentId ? { agentId } : {}) } as never)).context,
+    );
+  return contexts;
+};
+const reminded = (c: (readonly string[] | undefined)[]) =>
+  c.flatMap((x, i) => ((x ?? []).some((t) => t.includes("call Checkpoint")) ? [i + 1] : []));
+
+test("every 15th tool call since the last checkpoint carries a reminder", async ($, on) => {
+  world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  expect(reminded(await work($, 31))).toEqual([15, 30]);
+});
+
+test("a checkpoint starts the count again", async ($, on) => {
+  world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await work($, 10);
+  await checkpoint($, PART);
+  expect(reminded(await work($, 15))).toEqual([15]);
+});
+
+test("no reminder for subagents, while off, or in a -p run", async ($, on) => {
+  world(on);
+
+  expect(reminded(await work($, 15, "agent-1"))).toEqual([]);
+  await slash($, "off");
+  expect(reminded(await work($, 15))).toEqual([]);
+  await slash($, "on");
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: false });
+  expect(reminded(await work($, 15))).toEqual([]);
 });
 
 // ---- subagents

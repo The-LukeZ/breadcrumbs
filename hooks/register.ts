@@ -32,6 +32,11 @@ const MAX_CONTINUATIONS = 25;
 export const continuationPrompt = (next: string) =>
   `Continue with the next part: ${next}\nThe original request and the progress log above are your history. Call Checkpoint when this part is done, with status "done" once the whole original request is finished.`;
 
+/** Main-thread tool calls between reminders to checkpoint. */
+const REMIND_EVERY = 15;
+/** Added after a tool result: the description alone is read once and then ignored on long turns. */
+export const REMINDER = `breadcrumbs: ${REMIND_EVERY} tool calls since the last checkpoint. If you have just finished a self-contained part of the original request, call Checkpoint now and end your turn. If you are in the middle of a part, carry on and ignore this.`;
+
 /** The tool the model calls at the end of each self-contained part of a request. */
 export const CHECKPOINT = "Checkpoint";
 export const CHECKPOINT_RESULT =
@@ -331,6 +336,8 @@ type State = {
    * Pinned in every checkpoint clear; emptied once the request is done.
    */
   requests: string[];
+  /** Main-thread tool calls since the last Checkpoint call, for the reminder. */
+  callsSinceCheckpoint: number;
   /** A main turn the person typed into: a checkpoint from it neither clears nor continues. */
   spokenTurn?: string;
 };
@@ -625,6 +632,7 @@ export const register: Register = (on) => {
     isRunning: false,
     continuations: 0,
     requests: [],
+    callsSinceCheckpoint: 0,
   };
 
   on("session.start", async ($, e, next) => {
@@ -658,6 +666,7 @@ export const register: Register = (on) => {
     const why = (await notOffered($, st)) ?? checkInput(e);
     if (why !== undefined) return { deny: why };
     const input = e;
+    st.callsSinceCheckpoint = 0;
     const gen = st.generation;
     const sessionId = await $.session.id();
     // the last call of a turn decides what follows it
@@ -682,6 +691,14 @@ export const register: Register = (on) => {
       }
     });
     return { result: CHECKPOINT_RESULT } as never;
+  });
+
+  on("tool.call", async ($, e, next) => {
+    const result = await next(e);
+    if (e.agentId !== undefined || (e.tool as string) === CHECKPOINT) return result;
+    if (++st.callsSinceCheckpoint % REMIND_EVERY !== 0 || "deny" in result) return result;
+    if ((await notOffered($, st)) !== undefined) return result;
+    return { ...result, context: [...(result.context ?? []), REMINDER] };
   });
 
   on("prompt.submit", async (_, e, next) => {
@@ -747,6 +764,7 @@ export const register: Register = (on) => {
     st.pending = undefined;
     st.requests = [];
     st.continuations = 0;
+    st.callsSinceCheckpoint = 0;
     try {
       // fs writes only, then at most one process: this fits the hook's short budget
       await mergeAgents($, e.sessionId, true);
