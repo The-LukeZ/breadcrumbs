@@ -13,8 +13,7 @@ import {
   ledgerPathIn,
   ledgerPlan,
   normRoot,
-  taskDoneIn,
-  workspaceScript,
+  workspaceIn,
 } from "./register";
 
 const ROOT = "/repo";
@@ -26,10 +25,6 @@ type World = {
   store?: Record<string, unknown>;
   /** What the context holds, as `$.session.usage()` reports it. */
   tokens?: number;
-  /** What `sdd-workspace` prints. */
-  workspace?: string;
-  /** How process.run behaves: exits 1 for `sdd-workspace`, or rejects. */
-  run?: "fail" | "ok" | "reject";
   /** What compaction does: succeeds, is vetoed by another hook, or throws. */
   compact?: "ok" | "skip" | "reject";
   /** The listed subagents, read at every call. */
@@ -43,7 +38,6 @@ const world = (on: On, opts: World = {}) => {
   mock.store(on, opts.store ?? {});
   const files = new Map<string, string>();
   const compactions: (string | undefined)[] = [];
-  const runs: (readonly string[])[] = [];
   /** What the base Bash call prints. */
   const out = { text: "" };
   const toasts: string[] = [];
@@ -88,15 +82,6 @@ const world = (on: On, opts: World = {}) => {
       value: { startedAt: 0, context: { tokens: opts.tokens ?? 150_000, window: 200_000 }, rateLimits: [] },
     } as never;
   });
-  on("process.run", (_, e) => {
-    runs.push(e.argv);
-    if (opts.run === "reject") throw new Error("spawn failed");
-    const isWorkspace = e.argv.some((a) => a.includes("sdd-workspace"));
-    if (!isWorkspace || opts.run === "fail" || opts.workspace === undefined) {
-      return { value: { exitCode: 1, stdout: "", stderr: "no" } } as never;
-    }
-    return { value: { exitCode: 0, stdout: `${opts.workspace}\n`, stderr: "" } } as never;
-  });
   // the plugin's own continuations; a test's prompts pass through as typed
   const submits: string[] = [];
   on("prompt.submit", (_, e) => {
@@ -104,7 +89,7 @@ const world = (on: On, opts: World = {}) => {
     return { text: e.text };
   });
 
-  return { files, compactions, submits, runs, out, toasts };
+  return { files, compactions, submits, out, toasts };
 };
 
 const answer = { answer: "ok", durationMs: 1, isAborted: false, turnId: "t1", reason: "answer" } as const;
@@ -190,20 +175,6 @@ test("a ledger path is found in POSIX, Windows and JSON-escaped spellings", asyn
   expect(ledgerPathIn("cat /repo/.superpowers/sdd/p/brief-3.md")).toBeUndefined();
 });
 
-test("task-done gives its script and plan, quoted or not", async () => {
-  expect(taskDoneIn("/s/executing-plans/scripts/task-done docs/plan.md 3 abc -- bun test")).toEqual({
-    script: "/s/executing-plans/scripts/task-done",
-    plan: "docs/plan.md",
-  });
-  expect(taskDoneIn('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3 abc -- x')?.plan).toBe(
-    "docs/my plan.md",
-  );
-  expect(taskDoneIn("/s/executing-plans/scripts/task-done-x docs/plan.md 3")).toBeUndefined();
-  expect(workspaceScript("C:\\s\\executing-plans\\scripts\\task-done")).toBe(
-    "C:\\s\\subagent-driven-development/scripts/sdd-workspace",
-  );
-});
-
 test("ledgers and plans give their plan path, tasks and last task", async () => {
   const ledger = "# SDD ledger \u2014 plan: docs/plan.md\nTask 1: complete (x)\nTask 2: complete (y)\n";
   expect(ledgerPlan(ledger)).toBe("docs/plan.md");
@@ -219,7 +190,7 @@ test("callText leaves out the reserved keys and reads the core text", async () =
   expect(callText({}, { result: { a: 1 } })).toBe('\n{"a":1}');
 });
 
-test("ledger paths and task-done calls are found in a tool call's raw text", async () => {
+test("ledger paths are found in a tool call's raw text", async () => {
   const call = (command: string, text = "") => callText({ tool: "Bash", command }, { text });
   const win = "C:\\repo\\new\\tmp\\.superpowers\\sdd\\p\\progress.md";
   const want = "C:/repo/new/tmp/.superpowers/sdd/p/progress.md";
@@ -241,15 +212,18 @@ test("ledger paths and task-done calls are found in a tool call's raw text", asy
   expect(ledgerPathIn(call("Add-Content 'C:\\Users\\John Doe\\r\\.superpowers\\sdd\\p\\progress.md' x"))).toBe(
     "C:/Users/John Doe/r/.superpowers/sdd/p/progress.md",
   );
-  const script = "C:\\s\\executing-plans\\scripts\\task-done";
-  expect(taskDoneIn(call('/s/executing-plans/scripts/task-done "docs/plan.md" 3 abc -- x'))).toEqual({
-    script: "/s/executing-plans/scripts/task-done",
-    plan: "docs/plan.md",
-  });
-  expect(taskDoneIn(call('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3'))?.plan).toBe("docs/my plan.md");
-  const found = taskDoneIn(call('& "' + script + '" docs\\plan.md 3 abc -- x'));
-  expect(found).toEqual({ script, plan: "docs\\plan.md" });
-  expect(workspaceScript(found?.script ?? "")).toBe("C:\\s\\subagent-driven-development/scripts/sdd-workspace");
+});
+
+test("a plan workspace is found bare, quoted, in a brief path and with either slash", async () => {
+  expect(workspaceIn("x\nC:/r/.superpowers/sdd/p\n")).toBe("C:/r/.superpowers/sdd/p");
+  expect(workspaceIn("brief: C:/r/.superpowers/sdd/p/task-1-brief.md\nbase: abc")).toBe("C:/r/.superpowers/sdd/p");
+  expect(workspaceIn("cat C:\\r\\.superpowers\\sdd\\p\\progress.md")).toBe("C:/r/.superpowers/sdd/p");
+  expect(workspaceIn("cat 'C:/Users/John Doe/r/.superpowers/sdd/my plan/progress.md'")).toBe(
+    "C:/Users/John Doe/r/.superpowers/sdd/my plan",
+  );
+  expect(workspaceIn("ls .superpowers/sdd/p")).toBe(".superpowers/sdd/p");
+  expect(workspaceIn("cat /r/.superpowers/sdd/.gitignore")).toBeUndefined();
+  expect(workspaceIn("cat /r/.superpowers/progress.md")).toBeUndefined();
 });
 
 // ---- plan runs: detection and arming
@@ -352,58 +326,48 @@ test("a line the ledger does not hold does not arm", async ($, on) => {
   expect(r.context).toBeUndefined();
 });
 
-test("task-done output finds the ledger through sdd-workspace", async ($, on) => {
-  const w = planWorld(on, { workspace: "/repo/.superpowers/sdd/p" });
+const TASK_DONE = "/s/executing-plans/scripts/task-done /repo/docs/p.md 1 abc -- bun test";
+const SETUP = "bash /s/subagent-driven-development/scripts/sdd-workspace /repo/docs/p.md";
+
+test("executing-plans: the workspace sdd-workspace printed holds the ledger task-done wrote", async ($, on) => {
+  const w = planWorld(on);
   await plan($);
   await $.turn.start({ text: "go", turnId: "t1" });
-  const r = await bash(
-    $,
-    w,
-    "/s/executing-plans/scripts/task-done /repo/docs/p.md 1 abc -- bun test",
-    "ledger: Task 1: complete (...)",
-  );
-  expect(w.runs).toEqual([["bash", "/s/subagent-driven-development/scripts/sdd-workspace", "/repo/docs/p.md"]]);
+  await bash($, w, SETUP, "C:/repo/.superpowers/sdd/p");
+  const r = await bash($, w, TASK_DONE, "ledger: Task 1: complete (...)");
   expect(r.context).toEqual([endTurnNote(1, 150_000)]);
 });
 
-test("a quoted plan path reaches sdd-workspace unquoted", async ($, on) => {
-  const w = planWorld(on, { workspace: "/repo/.superpowers/sdd/p" });
+test("executing-plans: a brief path from task-start records the workspace", async ($, on) => {
+  const w = planWorld(on);
   await plan($);
   await $.turn.start({ text: "go", turnId: "t1" });
   await bash(
     $,
     w,
-    '"/s/executing-plans/scripts/task-done" "/repo/my plan.md" 1 abc -- x',
-    "ledger: Task 1: complete (...)",
+    "/s/executing-plans/scripts/task-start /repo/docs/p.md 1",
+    "brief: .superpowers/sdd/p/task-1-brief.md\nbase: abc",
   );
-  expect(w.runs[0]?.[2]).toBe("/repo/my plan.md");
+  const r = await bash($, w, TASK_DONE, "ledger: Task 1: complete (...)");
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
 });
 
-test("a failing sdd-workspace falls back to the last ledger seen", async ($, on) => {
-  const w = planWorld(on, { run: "fail" }, "Task 1: complete (x)\nTask 2: complete (y)\n");
+test("executing-plans: the next task-done finds the same workspace", async ($, on) => {
+  const w = planWorld(on, {}, "Task 1: complete (x)\nTask 2: complete (y)\n");
   await plan($);
   await $.turn.start({ text: "go", turnId: "t1" });
-  await bash($, w, append(1));
+  await bash($, w, SETUP, "C:/repo/.superpowers/sdd/p");
+  await bash($, w, TASK_DONE, "ledger: Task 1: complete (...)");
   await $.turn.start({ text: "next", turnId: "t2" });
-  const r = await bash(
-    $,
-    w,
-    "/s/executing-plans/scripts/task-done /repo/docs/p.md 2 abc -- x",
-    "ledger: Task 2: complete (...)",
-  );
+  const r = await bash($, w, TASK_DONE.replace(" 1 ", " 2 "), "ledger: Task 2: complete (...)");
   expect(r.context).toEqual([endTurnNote(2, 150_000)]);
 });
 
-test("a failing sdd-workspace with no ledger seen arms nothing", async ($, on) => {
-  const w = planWorld(on, { run: "reject" });
+test("task-done output with no workspace seen arms nothing", async ($, on) => {
+  const w = planWorld(on);
   await plan($);
   await $.turn.start({ text: "go", turnId: "t1" });
-  const r = await bash(
-    $,
-    w,
-    "/s/executing-plans/scripts/task-done /repo/docs/p.md 1 abc -- x",
-    "ledger: Task 1: complete (...)",
-  );
+  const r = await bash($, w, TASK_DONE, "ledger: Task 1: complete (...)");
   expect(r.context).toBeUndefined();
   expect(r.deny).toBeUndefined();
 });

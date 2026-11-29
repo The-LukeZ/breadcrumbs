@@ -41,18 +41,16 @@ export const ledgerPathIn = (text: string): string | undefined => {
   return new RegExp(bare).exec(t)?.[1];
 };
 
-/** The script and plan of a `<path>task-done <plan> <N> ...` call, unquoted. */
-export const taskDoneIn = (text: string): { script: string; plan: string } | undefined => {
-  const m = text.match(
-    /(?:"([^"]*[/\\]task-done)"|'([^']*[/\\]task-done)'|([^\s"']*[/\\]task-done))\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))/,
-  );
-  if (!m) return undefined;
-  return { script: m[1] ?? m[2] ?? m[3] ?? "", plan: m[4] ?? m[5] ?? m[6] ?? "" };
+/** The first `.superpowers/sdd/<dir>` workspace named in the text, as in `ledgerPathIn`, without what follows `<dir>`. */
+export const workspaceIn = (text: string): string | undefined => {
+  const t = text.replace(/\\+/g, "/");
+  const start = /(?:\/|[\w.~][^\s"'<>=/]*\/)/.source;
+  const dir = String.raw`\.superpowers/sdd/[^/\s"'<>.][^/"'<>]*?`;
+  const quoted = new RegExp(String.raw`["']((?:${start}[^"']*?)?${dir})(?:/[^"']*)?["']`).exec(t);
+  if (quoted) return quoted[1];
+  const bare = new RegExp(String.raw`(?:^|[\s"'=>])((?:${start}[^\s"'<>=]*?)?${dir})(?=[/\s"'<>]|$)`).exec(t);
+  return bare?.[1]?.replace(/[.,;:)\]]+$/, "");
 };
-
-/** The sdd-workspace script that sits beside a task-done script's skill. */
-export const workspaceScript = (taskDone: string): string =>
-  taskDone.replace(/executing-plans[/\\]scripts[/\\]task-done$/, "subagent-driven-development/scripts/sdd-workspace");
 
 /** The plan path in a ledger's first line, `# SDD ledger \u2014 plan: <path>`. */
 export const ledgerPlan = (ledger: string): string | undefined =>
@@ -117,7 +115,7 @@ type State = {
   /** Continuations submitted since the person's last own prompt. */
   continuations: number;
   /** The plan run: its skill, and what was seen of its ledger. A new skill call replaces it. */
-  run?: { skill: string; ledger?: string; plan?: string; lastTask?: number; done: Set<number> };
+  run?: { skill: string; workspace?: string; ledger?: string; plan?: string; lastTask?: number; done: Set<number> };
   /** A clear armed by a ledgered task: the turn must end, then the context is cleared. */
   armed?: {
     turnId?: string;
@@ -211,34 +209,30 @@ const absolute = async ($: EngineInterface, path: string): Promise<string> => {
   return `${root}/${path.replace(/^\.\//, "")}`;
 };
 
-/** The ledger a call wrote: the path it names, else the one `sdd-workspace` gives for its `task-done` plan, else the last seen. Never throws. */
-export const findLedger = async (
-  $: EngineInterface,
-  st: State,
-  text: string,
-  cwd: string,
-): Promise<string | undefined> => {
+/** Records the plan workspace a call names, absolute. */
+export const noteWorkspace = async ($: EngineInterface, st: State, text: string): Promise<void> => {
+  const run = st.run;
+  const named = run && workspaceIn(text);
+  if (!run || !named) return;
+  run.workspace = await absolute($, named);
+};
+
+/** The ledger a call wrote: the path it names, else the one in the plan workspace seen, else none. */
+export const findLedger = async ($: EngineInterface, st: State, text: string): Promise<string | undefined> => {
   const named = ledgerPathIn(text);
   if (named) return absolute($, named);
-  const done = taskDoneIn(text);
-  if (done) {
-    try {
-      const r = await $.process.run(["bash", workspaceScript(done.script), done.plan], { cwd });
-      if (r.exitCode === 0 && r.stdout.trim()) return absolute($, `${r.stdout.trim()}/progress.md`);
-    } catch {
-      // fall through to the last ledger seen
-    }
-  }
-  return st.run?.ledger;
+  const ws = st.run?.workspace;
+  return ws === undefined ? undefined : `${ws}/progress.md`;
 };
 
 /** Reads a call's text for completed tasks the ledger confirms; arms the clear when the context is large and returns the note. */
 export const onLedgerCall = async ($: EngineInterface, st: State, text: string): Promise<string | undefined> => {
   const run = st.run;
   if (!run) return undefined;
+  await noteWorkspace($, st, text);
   const found = completedIn(text).filter((n) => !run.done.has(n));
   if (!found.length) return undefined;
-  const ledgerPath = await findLedger($, st, text, await $.session.root());
+  const ledgerPath = await findLedger($, st, text);
   if (!ledgerPath) return undefined;
   const ledger = await tryRead($, ledgerPath);
   if (ledger === undefined) return undefined;
@@ -250,6 +244,7 @@ export const onLedgerCall = async ($: EngineInterface, st: State, text: string):
   const tokens = (await $.session.usage()).context.tokens ?? 0;
   for (const n of confirmed) run.done.add(n);
   run.ledger = ledgerPath;
+  run.workspace = ledgerPath.replace(/[\\/]progress\.md$/, "");
   run.plan = plan;
   if (planText !== undefined) run.lastTask = lastTask(planText);
   const n = Math.max(...confirmed);
