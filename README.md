@@ -20,12 +20,12 @@ A checkpoint call carries the entry: a title, a summary, `part` or `done`, and f
 The loop stops when:
 
 - the model checkpoints `done`: the context is cleared, nothing more is sent;
-- you send a prompt yourself, at the terminal or through Remote Control. One typed while the checkpoint turn still runs also keeps the context, so the model reads your message. Your prompt becomes the new pinned request;
+- you send a prompt yourself, at the terminal or through Remote Control. One typed while the checkpoint turn still runs also keeps the context, so the model reads your message. Your prompt is pinned after the original one, so a correction or a "go on" never replaces what you first asked for;
 - 25 parts in a row have been continued without a prompt from you (a toast says so; send any prompt to go on);
-- the checkpoint turn was aborted or failed: the entry stays, the context is kept;
+- the checkpoint turn was aborted or failed, or you press Esc on any turn while the next part waits: the entry stays, the context is kept;
 - breadcrumbs is turned off, or the session is cleared or ends.
 
-A background task finishing (a shell, an agent, a notification) only delays the clear and the next part until that turn ends. Subagents can't checkpoint; their logging is unchanged. The tool is not offered in `-p` runs or while breadcrumbs is off. Turning breadcrumbs on mid-session may only offer the tool after the next compaction, since a conversation keeps the tools it started with until then.
+A background task finishing (a shell, an agent, a notification) only delays the clear and the next part until that turn ends; that turn gets its own entry, but only the checkpoint clears. Once a request is done (a `done` checkpoint or a finished task), your next prompt starts a new pinned request. Subagents can't checkpoint; their logging is unchanged. The tool is not offered in `-p` runs or while breadcrumbs is off. Turning breadcrumbs on mid-session may only offer the tool after the next compaction, since a conversation keeps the tools it started with until then.
 
 ## Install
 

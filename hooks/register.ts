@@ -325,9 +325,19 @@ type State = {
   pending?: Pending;
   /** Continuations submitted since the person's last own prompt. */
   continuations: number;
-  /** The person's last own prompt, pinned in every clear. */
-  request?: string;
+  /**
+   * The person's own prompts since the last finished request, oldest first: the
+   * one that started the loop and every later one (a correction, a "go on").
+   * Pinned in every checkpoint clear; emptied once the request is done.
+   */
+  requests: string[];
+  /** A main turn the person typed into: a checkpoint from it neither clears nor continues. */
+  spokenTurn?: string;
 };
+
+/** The person's prompts as one pinned block: the first verbatim, later ones marked. */
+const pinnedRequest = (requests: readonly string[]) =>
+  requests.map((r, i) => (i === 0 ? r : `Later prompt from the person:\n${r}`)).join("\n\n");
 
 type Pending = {
   /** The turn that called the tool. */
@@ -413,7 +423,7 @@ export const mergeAgents = async ($: EngineInterface, sessionId: string, isAll =
   for (const name of done) await $.fs.write(`${agents}/${name}`, "");
 };
 
-const record = async ($: EngineInterface, st: State, gen: number, turn: number) => {
+const record = async ($: EngineInterface, st: State, gen: number, turn: number, isLogOnly = false) => {
   if (gen !== st.generation) return;
   $.ui.status("breadcrumbs: writing progress");
   try {
@@ -432,6 +442,8 @@ const record = async ($: EngineInterface, st: State, gen: number, turn: number) 
     const entry = `\n## ${human()} · ${isDone ? "DONE" : "in progress"} · ${title}\n\n${body || "- (no details)"}\n`;
     await appendToLog($, sessionId, entry);
     if (!isDone) return;
+    // a checkpoint waited on this turn's end: it clears and continues, this entry is only logged
+    if (isLogOnly) return;
     if (turn !== st.mainTurns) {
       $.ui.toast("breadcrumbs: logged, context kept (a newer turn started)");
       return;
@@ -440,9 +452,9 @@ const record = async ($: EngineInterface, st: State, gen: number, turn: number) 
     if (!(await resolveEnabled($)).isEnabled || !(await isCurrent())) return;
     try {
       const { file } = await paths($);
-      const compacted = await $.session.compact({
-        instructions: clearInstructions(await readText($, file), st.request),
-      });
+      const compacted = await $.session.compact({ instructions: clearInstructions(await readText($, file)) });
+      // the request is finished: the next prompt starts a new one
+      st.requests = [];
       if (compacted.skip !== undefined) $.ui.toast(`breadcrumbs: logged, context kept (${compacted.skip})`);
       else $.ui.toast(`breadcrumbs: "${title}" done, context cleared to PROGRESS.md`);
     } catch (err) {
@@ -465,7 +477,11 @@ const record = async ($: EngineInterface, st: State, gen: number, turn: number) 
  */
 const flushCheckpoint = async ($: EngineInterface, st: State) => {
   const p = st.pending;
-  if (p === undefined || !p.isReady || p.isCancelled || st.isRunning) return;
+  if (p?.isCancelled) {
+    st.pending = undefined;
+    return;
+  }
+  if (p === undefined || !p.isReady || st.isRunning) return;
   const isCurrent = async () => p.gen === st.generation && (await $.session.id()) === p.sessionId;
   if (!(await isCurrent()) || !(await resolveEnabled($)).isEnabled) {
     st.pending = undefined;
@@ -474,7 +490,9 @@ const flushCheckpoint = async ($: EngineInterface, st: State) => {
   let skip: string | undefined;
   try {
     const { file } = await paths($);
-    skip = (await $.session.compact({ instructions: clearInstructions(await readText($, file), st.request) })).skip;
+    skip = (
+      await $.session.compact({ instructions: clearInstructions(await readText($, file), pinnedRequest(st.requests)) })
+    ).skip;
   } catch {
     // a turn is running: the next turn end tries again
     return;
@@ -485,6 +503,7 @@ const flushCheckpoint = async ($: EngineInterface, st: State) => {
     return;
   }
   if (p.status === "done") {
+    st.requests = [];
     $.ui.toast(`breadcrumbs: "${p.title}" done, context cleared to PROGRESS.md`);
     return;
   }
@@ -605,6 +624,7 @@ export const register: Register = (on) => {
     isInteractive: true,
     isRunning: false,
     continuations: 0,
+    requests: [],
   };
 
   on("session.start", async ($, e, next) => {
@@ -648,7 +668,8 @@ export const register: Register = (on) => {
       next: input.next?.trim(),
       gen,
       sessionId,
-      isCancelled: false,
+      // the person spoke in this turn: their message stands, the loop stops
+      isCancelled: st.turnId !== undefined && st.spokenTurn === st.turnId,
       isReady: false,
     };
     void enqueue(st, async () => {
@@ -664,17 +685,16 @@ export const register: Register = (on) => {
   });
 
   on("prompt.submit", async (_, e, next) => {
-    // the plugin's own continuations never reach this hook: every prompt here is someone else's.
-    // Only the person's own (terminal or Remote Control) stops the loop; notifications only delay it.
+    // The plugin's own continuations arrive here too (origin `plugin`) and are ignored.
+    // Only the person's own prompts (terminal or Remote Control) stop the loop; notifications only delay it.
     const kind = e.origin.kind;
     if (e.command === undefined && (kind === "composer" || kind === "bridge")) {
-      st.request = e.text;
+      st.requests = [...st.requests, e.text];
       st.continuations = 0;
-      if (st.pending !== undefined) {
-        // typed into the running checkpoint turn or after it: their message stays in context
-        st.pending.isCancelled = true;
-        st.pending = undefined;
-      }
+      // typed into a running turn: a checkpoint from that turn must not clear their message away
+      if (e.turnId !== undefined) st.spokenTurn = e.turnId;
+      // kept, not dropped, so its own turn still skips the fork; turn end or the flush drops it
+      if (st.pending !== undefined) st.pending.isCancelled = true;
     }
     return next(e);
   });
@@ -697,12 +717,16 @@ export const register: Register = (on) => {
       // this turn called Checkpoint: its entry is written, so no fork
       const isOwn = p !== undefined && !p.isReady && p.turnId === e.turnId;
       if (isOwn) {
-        if (e.reason === "answer") p.isReady = true;
+        if (e.reason === "answer" && !p.isCancelled) p.isReady = true;
         else st.pending = undefined;
+      } else if (e.reason === "aborted" && p?.isReady) {
+        // Esc on any turn while a checkpoint waits: the person wants it to stop
+        st.pending = undefined;
       } else if (st.isInteractive && e.reason === "answer" && (await resolveEnabled($)).isEnabled) {
         const turn = st.mainTurns;
+        const isLogOnly = p?.isReady === true && !p.isCancelled;
         // Detached so the turn ends first; the fork and the compaction run after it.
-        void enqueue(st, () => record($, st, gen, turn));
+        void enqueue(st, () => record($, st, gen, turn, isLogOnly));
       }
       // a checkpoint waiting on this turn's end, its own or a background one's
       if (st.pending?.isReady) void enqueue(st, () => flushCheckpoint($, st));
@@ -721,6 +745,8 @@ export const register: Register = (on) => {
     // anything still queued belongs to the conversation that is ending
     st.generation++;
     st.pending = undefined;
+    st.requests = [];
+    st.continuations = 0;
     try {
       // fs writes only, then at most one process: this fits the hook's short budget
       await mergeAgents($, e.sessionId, true);

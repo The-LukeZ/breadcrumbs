@@ -592,7 +592,7 @@ test("a background notification turn delays the continuation until it ends", asy
   expect(w.submits).toHaveLength(1);
 });
 
-test("the person's prompt is pinned in later clears and resets the cap", async ($, on) => {
+test("the person's prompts since the loop began are pinned, and a prompt resets the cap", async ($, on) => {
   const clock = mock.clock(on);
   const w = world(on);
 
@@ -603,12 +603,107 @@ test("the person's prompt is pinned in later clears and resets the cap", async (
   }
   expect(w.compactions[0]).toContain("<original-request>\nBuild the bot\n</original-request>");
 
-  await prompt($, "Now add a /stats command", "composer");
+  await prompt($, "go on", "composer");
   await checkpointTurn($, "t26");
   await until(clock, () => w.submits.length === 26);
 
   expect(w.submits).toHaveLength(26);
-  expect(w.compactions.at(-1)).toContain("<original-request>\nNow add a /stats command\n</original-request>");
+  const last = w.compactions.at(-1) ?? "";
+  expect(last).toContain("<original-request>\nBuild the bot\n");
+  expect(last).toContain("go on\n</original-request>");
+});
+
+test("a done checkpoint ends the pinned request; the next prompt starts a new one", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await prompt($, "Build the bot", "composer");
+  await checkpointTurn($, "t1", { title: "Bot", summary: "- built", status: "done" });
+  await until(clock, () => w.compactions.length === 1);
+  await prompt($, "Add a /stats command", "composer");
+  await checkpointTurn($, "t2");
+  await until(clock, () => w.compactions.length === 2);
+
+  expect(w.compactions[1]).toContain("<original-request>\nAdd a /stats command\n</original-request>");
+  expect(w.compactions[1]).not.toContain("Build the bot");
+});
+
+test("a new session pins nothing from the old one", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await prompt($, "Build the bot", "composer");
+  await $.session.end(end("clear"));
+  w.s.sessionId = "s2";
+  await checkpointTurn($, "t1");
+  await until(clock, () => w.compactions.length === 1);
+
+  expect(w.compactions[0]).not.toContain("<original-request>");
+});
+
+test("a prompt typed into the checkpoint turn makes no fork call and no clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: x\n- y" });
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await prompt($, "ok, stop there", "composer", "t1");
+  await $.turn.complete(answer);
+  await until(clock, () => w.files.has(PROGRESS));
+  await clock.advance(20);
+
+  expect(w.calls.fork).toBe(0);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("a checkpoint call after the person typed into the turn does not restart the loop", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await prompt($, "use sqlite instead", "composer", "t1");
+  await checkpoint($, { ...PART, title: "Switched to sqlite" });
+  await $.turn.complete(answer);
+  await until(clock, () => w.files.get(PROGRESS)?.includes("sqlite") ?? false);
+  await clock.advance(20);
+
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("a fork DONE on a background turn leaves the clear to the waiting checkpoint", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { fork: "STATUS: DONE\nTITLE: bg\n- shell done" });
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await $.turn.complete(answer);
+  await $.turn.start({ text: "shell finished", turnId: "t2" });
+  await $.turn.complete({ ...answer, turnId: "t2" });
+  await until(clock, () => w.submits.length > 0);
+  await clock.advance(20);
+
+  expect(w.files.get(PROGRESS)).toContain("DONE · bg");
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toHaveLength(1);
+  expect(w.toasts.join("\n")).not.toContain("done, context cleared");
+});
+
+test("Esc on a background turn stops the waiting checkpoint", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await $.turn.complete(answer);
+  await $.turn.start({ text: "shell finished", turnId: "t2" });
+  await $.turn.complete({ ...answer, turnId: "t2", reason: "aborted", isAborted: true });
+  await clock.advance(50);
+
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
 });
 
 // ---- subagents
