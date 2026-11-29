@@ -1,7 +1,7 @@
 import { expect, mock, test } from "claude-code/testing";
 import type { AgentInfo, On, SessionMessage } from "claude-code";
 import type { Engine, MockClock } from "claude-code/testing";
-import { agentEntry, clearInstructions, normRoot, parseReply, trimLog } from "./register";
+import { agentEntry, clearInstructions, normRoot, parseReply, trimLog, withCheckpoint } from "./register";
 
 const ROOT = "/repo";
 const BC = `${ROOT}/.claude/breadcrumbs`;
@@ -146,6 +146,8 @@ const world = (on: On, opts: World = {}) => {
     toasts.push(e.text);
     return { value: undefined };
   });
+  // the engine's own pool, beneath the plugin's tool.list hook
+  on("tool.list", () => ({ value: [] }));
 
   return { files, toasts, runs, compactions, reads, calls, s, put };
 };
@@ -346,6 +348,96 @@ test("a -p run logs nothing", async ($, on) => {
 
   expect(w.calls.fork).toBe(0);
   expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+// ---- checkpoints
+
+type Checkpoint = { title: string; summary: string; status: "part" | "done"; next?: string; agentId?: string };
+const checkpoint = ($: Engine, input: Checkpoint) => $.tool.call({ tool: "Checkpoint", ...input } as never);
+const PART: Checkpoint = { title: "Repo", summary: "- added repo.ts", status: "part", next: "handlers" };
+const TOOL = { name: "Read", description: "reads", mcp: false };
+
+// The test kit raises no tool.list; the hook's answer is withCheckpoint, its gate the same
+// one tool.call refuses on. That the engine takes the entry is the live check's to show.
+test("the Checkpoint tool joins the pool only while offered, once", async () => {
+  const on = withCheckpoint([TOOL], true);
+  expect(on.map((t) => t.name)).toEqual(["Read", "Checkpoint"]);
+  expect(on[1]?.inputSchema).toMatchObject({ required: ["title", "summary", "status"] });
+  expect(withCheckpoint(on, true).filter((t) => t.name === "Checkpoint")).toHaveLength(1);
+  expect(withCheckpoint([TOOL], false)).toEqual([TOOL]);
+});
+
+test("a checkpoint call is refused while off or in a -p run", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on, { store: { "enabled:global": false } });
+
+  expect((await checkpoint($, PART)).deny).toContain("off");
+  await slash($, "reset --global");
+  await $.session.start({ cwd: ROOT, surface: null, isInteractive: false });
+  expect((await checkpoint($, PART)).deny).toContain("interactive");
+  await clock.advance(20);
+
+  expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+test("/breadcrumbs off refuses later checkpoint calls", async ($, on) => {
+  world(on);
+  await slash($, "off");
+  expect((await checkpoint($, PART)).deny).toContain("off");
+});
+
+test("a checkpoint call logs the entry and asks the model to end its turn", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "build it", turnId: "t1" });
+  const r = await checkpoint($, PART);
+  await until(clock, () => w.files.has(PROGRESS));
+
+  expect(r.result).toContain("End your turn now");
+  const log = w.files.get(PROGRESS) ?? "";
+  expect(log).toContain("part · Repo");
+  expect(log).toContain("- added repo.ts");
+  expect(log).toContain("- next: handlers");
+  expect(w.calls.fork).toBe(0);
+});
+
+test("a subagent's checkpoint call is refused", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  const r = await checkpoint($, { ...PART, agentId: "agent-1" });
+  await clock.advance(20);
+
+  expect(r.deny).toContain("main conversation only");
+  expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+test("an invalid checkpoint call is refused and logs nothing", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  expect((await checkpoint($, { ...PART, next: undefined })).deny).toContain("next");
+  expect((await checkpoint($, { ...PART, title: " " })).deny).toContain("title");
+  expect((await checkpoint($, { ...PART, summary: "" })).deny).toContain("summary");
+  expect((await checkpoint($, { ...PART, status: "maybe" as never })).deny).toContain("status");
+  await clock.advance(20);
+
+  expect(w.files.has(PROGRESS)).toBe(false);
+});
+
+test("two checkpoint calls in one turn log two entries", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "build it", turnId: "t1" });
+  await checkpoint($, PART);
+  await checkpoint($, { title: "Handlers", summary: "- added handlers.ts", status: "done" });
+  await until(clock, () => w.files.get(PROGRESS)?.includes("Handlers") ?? false);
+
+  const log = w.files.get(PROGRESS) ?? "";
+  expect(log.indexOf("part · Repo")).toBeLessThan(log.indexOf("DONE · Handlers"));
+  expect(log).toContain(OWN);
 });
 
 // ---- subagents

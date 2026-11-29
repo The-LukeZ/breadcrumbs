@@ -1,4 +1,4 @@
-import type { Register, EngineInterface, SessionMessage, AgentInfo } from "claude-code";
+import type { Register, EngineInterface, SessionMessage, AgentInfo, ToolInfo } from "claude-code";
 
 const DIR = ".claude/breadcrumbs";
 const FILE = "PROGRESS.md";
@@ -24,6 +24,64 @@ TITLE: one line naming the task
 - open items or next steps, if any
 
 Use at most 8 bullets. Be concrete: name files, functions and values. Write it so a fresh session with no other context can carry on.`;
+
+/** The tool the model calls at the end of each self-contained part of a request. */
+export const CHECKPOINT = "Checkpoint";
+export const CHECKPOINT_RESULT =
+  "Logged. End your turn now with one short line; the context will be cleared to the progress log and you will be prompted to continue.";
+const CHECKPOINT_SPEC: ToolInfo = {
+  name: CHECKPOINT,
+  description:
+    "Call this when you have finished a self-contained part of a larger request and are about to start on the next part, or when the whole request is finished. A part is a unit of work that could be reviewed on its own: a feature, a module, a fix with its tests, a research question answered. Do not call it for small single-step requests or while waiting on the user. After calling it, end your turn with one short line; the context will be cleared to the progress log and you will be prompted to continue with `next`. Put everything the next part needs into `summary` and `next`; judge part or done against the original request.",
+  mcp: false,
+  inputSchema: {
+    type: "object",
+    properties: {
+      title: { type: "string", description: "One line naming the part just finished." },
+      summary: {
+        type: "string",
+        description:
+          "Bullets: what was done (files, commands, results), decisions and why, open items. Written so a fresh session with no other context can carry on.",
+      },
+      status: {
+        type: "string",
+        enum: ["part", "done"],
+        description: "part: more of the original request remains. done: the whole request is finished.",
+      },
+      next: {
+        type: "string",
+        description: "Required for part: what the next part is, concretely enough to start on it from the log alone.",
+      },
+    },
+    required: ["title", "summary", "status"],
+  },
+};
+
+/** The pool with the Checkpoint tool in it while it is offered, and without it otherwise. */
+export const withCheckpoint = (tools: readonly ToolInfo[], isOffered: boolean): ToolInfo[] => {
+  const rest = tools.filter((t) => t.name !== CHECKPOINT);
+  return isOffered ? [...rest, CHECKPOINT_SPEC] : rest;
+};
+
+type CheckpointInput = { title: string; summary: string; status: "part" | "done"; next?: string };
+
+const isText = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+
+/** Why a Checkpoint call's input is refused, naming the field; undefined when it is valid. */
+export const checkInput = (e: unknown): string | undefined => {
+  const i = (e ?? {}) as Record<string, unknown>;
+  if (!isText(i.title)) return "Checkpoint needs a non-empty `title`.";
+  if (!isText(i.summary)) return "Checkpoint needs a non-empty `summary`.";
+  if (i.status !== "part" && i.status !== "done") return 'Checkpoint needs `status` "part" or "done".';
+  if (i.status === "part" && !isText(i.next))
+    return 'Checkpoint with `status` "part" needs `next`: what the next part is.';
+  return undefined;
+};
+
+/** A checkpoint's log entry, in the same shape as the fork's. */
+export const checkpointEntry = (c: CheckpointInput) =>
+  `\n## ${human()} · ${c.status === "done" ? "DONE" : "part"} · ${c.title.trim()}\n\n${c.summary.trim()}\n` +
+  (c.status === "part" ? `- next: ${(c.next ?? "").trim()}\n` : "");
 
 /** Local time as parts, zero-padded: no date library needed for two fixed formats. */
 const parts = (d = new Date()) => {
@@ -252,6 +310,26 @@ type State = {
   queue: Promise<void>;
   /** False for `-p` runs and the SDK: nothing is logged there. */
   isInteractive: boolean;
+  /** The running or last main-thread turn's id (`turn.start`'s `turnId`). */
+  turnId?: string;
+  /** Whether a main-thread turn is running now. */
+  isRunning: boolean;
+  /** The last Checkpoint call of a main turn, waiting for that turn to end. */
+  pending?: Pending;
+};
+
+type Pending = {
+  /** The turn that called the tool. */
+  turnId?: string;
+  status: "part" | "done";
+  title: string;
+  next?: string;
+  gen: number;
+  sessionId: string;
+  /** A person's own prompt arrived: no clear, no continuation. */
+  isCancelled: boolean;
+  /** Its turn ended with an answer: the clear may run once no turn runs. */
+  isReady: boolean;
 };
 
 const enqueue = (st: State, job: () => Promise<void>) => {
@@ -424,6 +502,13 @@ export const resolveEnabled = async ($: EngineInterface): Promise<{ isEnabled: b
   return { isEnabled: true, source: "default" };
 };
 
+/** Why the Checkpoint tool is not offered now, undefined when it is. */
+const notOffered = async ($: EngineInterface, st: State) => {
+  if (!st.isInteractive) return "Checkpoint is for interactive sessions only.";
+  if (!(await resolveEnabled($)).isEnabled) return "breadcrumbs is off here; carry on without checkpoints.";
+  return undefined;
+};
+
 const USAGE = "Usage: /breadcrumbs [on|off|reset|status] [--global]";
 
 /** Runs `/breadcrumbs <args>` and returns the line it prints. */
@@ -440,6 +525,8 @@ export const runCommand = async ($: EngineInterface, args: string): Promise<stri
     if (!isGlobal && legacyKey(root) !== key) await $.store.delete(legacyKey(root));
     if (action === "reset") await $.store.delete(key);
     else await $.store.set(key, action === "on");
+    // the Checkpoint tool follows the setting from the next turn on
+    $.ui.invalidate("tool.list");
   } else if (action !== "status") {
     return USAGE;
   }
@@ -454,9 +541,11 @@ export const runCommand = async ($: EngineInterface, args: string): Promise<stri
 };
 
 export const register: Register = (on) => {
-  const st: State = { generation: 0, mainTurns: 0, queue: Promise.resolve(), isInteractive: true };
+  const st: State = { generation: 0, mainTurns: 0, queue: Promise.resolve(), isInteractive: true, isRunning: false };
 
   on("session.start", async ($, e, next) => {
+    // tool.list may have been answered before a -p run said so
+    if (st.isInteractive !== e.isInteractive) $.ui.invalidate("tool.list");
     st.isInteractive = e.isInteractive;
     await $.command.register({
       name: "breadcrumbs",
@@ -471,8 +560,51 @@ export const register: Register = (on) => {
 
   on("command.run", { command: "breadcrumbs" }, async ($, e) => ({ text: await runCommand($, e.args) }));
 
+  on("tool.list", async ($, e, next) => {
+    const listed = await next(e);
+    if (listed.value === undefined) return listed;
+    return { value: withCheckpoint(listed.value, (await notOffered($, st)) === undefined) };
+  });
+
+  // an added tool's name is in no type the engine ships: the matcher takes it as given
+  on("tool.call", { tool: CHECKPOINT as never }, async ($, call) => {
+    const e = call as unknown as CheckpointInput & { agentId?: string };
+    // the pool is shared with subagents, so the tool cannot be hidden from them
+    if (e.agentId !== undefined) return { deny: "Checkpoint is for the main conversation only." };
+    const why = (await notOffered($, st)) ?? checkInput(e);
+    if (why !== undefined) return { deny: why };
+    const input = e;
+    const gen = st.generation;
+    const sessionId = await $.session.id();
+    // the last call of a turn decides what follows it
+    st.pending = {
+      turnId: st.turnId,
+      status: input.status,
+      title: input.title.trim(),
+      next: input.next?.trim(),
+      gen,
+      sessionId,
+      isCancelled: false,
+      isReady: false,
+    };
+    void enqueue(st, async () => {
+      if (gen !== st.generation || (await $.session.id()) !== sessionId) return;
+      try {
+        await mergeAgents($, sessionId);
+        await appendToLog($, sessionId, checkpointEntry(input));
+      } catch (err) {
+        $.ui.toast(`breadcrumbs: checkpoint not logged (${err instanceof Error ? err.message : String(err)})`);
+      }
+    });
+    return { result: CHECKPOINT_RESULT } as never;
+  });
+
   on("turn.start", async (_, e, next) => {
-    if (e.agentId === undefined) st.mainTurns++;
+    if (e.agentId === undefined) {
+      st.mainTurns++;
+      st.turnId = e.turnId;
+      st.isRunning = true;
+    }
     return next(e);
   });
 
