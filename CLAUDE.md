@@ -24,11 +24,14 @@ Types (`EngineInterface`, `Register`, `AgentInfo`, `SessionMessage`) come from t
 
 ## Architecture
 
-`register(on)` wires four hooks sharing one `State` object:
+`register(on)` wires these hooks, sharing one `State` object:
 
 - `session.start`: registers the `/breadcrumbs` command, queues `prune` (housekeeping of emptied agent logs, old archives beyond 20, stale resume anchors).
-- `turn.start`: counts main-thread turns (`mainTurns`), so a DONE from an older turn never compacts a newer one.
-- `turn.complete`: main thread queues `record` (fork model with `FORK_PROMPT`, `parseReply`, append to `PROGRESS.md`, on DONE call `$.session.compact` with `clearInstructions`). Subagent turns queue `recordAgent` (no model call; builds entry from transcript via `agentEntry`, writes to `agents/<sessionId>--<agentId>.md`).
+- `turn.start`: counts main-thread turns (`mainTurns`), so a DONE from an older turn never compacts a newer one. Also sets `turnId` and `isRunning` for the main thread.
+- `tool.list`: adds the `Checkpoint` tool (`withCheckpoint`) while interactive and enabled. The test kit cannot raise `tool.list`, so tests cover `withCheckpoint` and the `tool.call` refusals.
+- `tool.call` (`Checkpoint`): refuses subagents, off, `-p` and bad input (`checkInput`); queues the entry (`checkpointEntry`) and sets `st.pending` for the current turn, the last call winning.
+- `prompt.submit`: a person's own prompt (`origin.kind` `composer` or `bridge`, not a slash command) sets `st.request`, resets `st.continuations` and cancels `st.pending`.
+- `turn.complete`: main thread clears `isRunning`. A turn that owns `st.pending` skips the fork: on `answer` the pending becomes ready, otherwise it is dropped. Other turns queue `record` (fork model with `FORK_PROMPT`, `parseReply`, append to `PROGRESS.md`, on DONE call `$.session.compact` with `clearInstructions`). Subagent turns queue `recordAgent` (no model call; builds entry from transcript via `agentEntry`, writes to `agents/<sessionId>--<agentId>.md`). After any main turn, a ready `pending` queues `flushCheckpoint` (clear, then continuation for `part`).
 - `session.end`: bumps `generation`, merges all agent logs, archives `PROGRESS.md` only on `clear` / `prompt_input_exit`.
 
 Key invariants:
@@ -39,6 +42,8 @@ Key invariants:
 - Agent logs merge into `PROGRESS.md` only once the agent is not in a `LIVE` status. Merged logs are emptied, not deleted (no shell needed); `prune` deletes empty ones later.
 - Resumed agents: per-agent last-logged message uuid is stored under `seen:<sessionId>` in `$.store`, so only new rows are logged.
 - Enabled setting lives in `$.store`: `enabled:project:<normRoot(root)>` outranks `enabled:global`; default on. `legacyKey` handles old un-normalised keys.
+- A continuation is only submitted by `flushCheckpoint`: after a clear that was not skipped, with no turn running, generation and session id checked, fewer than `MAX_CONTINUATIONS` (25) in a row. A compaction that rejects keeps `pending` for the next turn end. Only person prompts cancel it; other turns only delay it.
+- Hooks modules may pass `$` only to top-level functions (the loader checks this): keep helpers that take `$` outside `register`.
 - Nothing is logged when `isInteractive` is false (`-p`, SDK) or turn reason is not `answer`.
 
 ## Tests
