@@ -74,6 +74,34 @@ export const THRESHOLD = 100_000;
 export const endTurnNote = (n: number, tokens: number): string =>
   `breadcrumbs: Task ${n} is in the ledger and the context holds ${tokens} tokens. End your turn now. Breadcrumbs will clear the context and continue the plan from the ledger.`;
 
+type RunFacts = { skill: string; plan?: string; ledger: string };
+
+const nextStep = (isFinal: boolean) =>
+  isFinal ? "run the skill's final review of the whole branch." : "continue with the next task.";
+
+/** What the compaction summary must say, as exactly these lines. */
+export const clearInstructions = (run: RunFacts, task: number, isFinal: boolean): string =>
+  [
+    "Write the summary as exactly these lines and nothing else:",
+    `Plan run under ${run.skill}.`,
+    `Plan: ${run.plan ?? "see the ledger's first line"}`,
+    `Ledger: ${run.ledger}`,
+    `Last completed task: Task ${task}.`,
+    `Read the ledger and \`git log\`, then ${nextStep(isFinal)}`,
+  ].join("\n");
+
+/** The prompt that resumes the plan run after the clear. */
+export const continuationPrompt = (run: RunFacts, task: number, isFinal: boolean): string =>
+  [
+    `breadcrumbs cleared the context after Task ${task}. You are still running the plan under ${run.skill}; do not invoke the skill again.`,
+    `Plan: ${run.plan ?? "see the ledger's first line"}`,
+    `Ledger: ${run.ledger}`,
+    `Read the ledger and \`git log\`, then ${nextStep(isFinal)}`,
+  ].join("\n");
+
+/** Subagent statuses that still owe a result; an idle teammate would hold the clear forever. */
+const LIVE: ReadonlySet<string> = new Set(["pending", "running", "waiting"]);
+
 /** State one registration shares across its hooks. */
 type State = {
   /** Bumped at every session end: work queued before it is for a conversation that is gone. */
@@ -104,7 +132,7 @@ type State = {
   };
 };
 
-export const enqueue = (st: State, job: () => Promise<void>) => {
+const enqueue = (st: State, job: () => Promise<void>) => {
   const run = st.queue.then(job, job);
   st.queue = run.catch(() => {});
   return run;
@@ -172,6 +200,13 @@ const tryRead = async ($: EngineInterface, path: string): Promise<string | undef
   }
 };
 
+/** A path as given, or against the project root when it is relative. */
+const absolute = async ($: EngineInterface, path: string): Promise<string> => {
+  if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(path)) return path;
+  const root = (await $.session.root()).replace(/[\\/]+$/, "");
+  return `${root}/${path.replace(/^\.\//, "")}`;
+};
+
 /** The ledger a call wrote: the path it names, else the one `sdd-workspace` gives for its `task-done` plan, else the last seen. Never throws. */
 export const findLedger = async (
   $: EngineInterface,
@@ -180,12 +215,12 @@ export const findLedger = async (
   cwd: string,
 ): Promise<string | undefined> => {
   const named = ledgerPathIn(text);
-  if (named) return named;
+  if (named) return absolute($, named);
   const done = taskDoneIn(text);
   if (done) {
     try {
       const r = await $.process.run(["bash", workspaceScript(done.script), done.plan], { cwd });
-      if (r.exitCode === 0 && r.stdout.trim()) return `${r.stdout.trim()}/progress.md`;
+      if (r.exitCode === 0 && r.stdout.trim()) return absolute($, `${r.stdout.trim()}/progress.md`);
     } catch {
       // fall through to the last ledger seen
     }
@@ -205,13 +240,15 @@ export const onLedgerCall = async ($: EngineInterface, st: State, text: string):
   if (ledger === undefined) return undefined;
   const confirmed = found.filter((n) => ledgerHas(ledger, n));
   if (!confirmed.length) return undefined;
+  const named = ledgerPlan(ledger);
+  const plan = named === undefined ? run.plan : await absolute($, named);
+  const planText = plan === undefined ? undefined : await tryRead($, plan);
+  const tokens = (await $.session.usage()).context.tokens ?? 0;
   for (const n of confirmed) run.done.add(n);
   run.ledger = ledgerPath;
-  run.plan = ledgerPlan(ledger) ?? run.plan;
-  const planText = run.plan === undefined ? undefined : await tryRead($, run.plan);
+  run.plan = plan;
   if (planText !== undefined) run.lastTask = lastTask(planText);
   const n = Math.max(...confirmed);
-  const tokens = (await $.session.usage()).context.tokens ?? 0;
   if (tokens < THRESHOLD) return undefined;
   st.armed = {
     turnId: st.turnId,
@@ -224,6 +261,57 @@ export const onLedgerCall = async ($: EngineInterface, st: State, text: string):
     isCancelled: false,
   };
   return endTurnNote(n, tokens);
+};
+
+/**
+ * After the armed turn ended with an answer: compacts to the few lines, then
+ * continues. A turn that started meanwhile makes the compaction reject; the
+ * clear then waits for that turn's end. Live subagents hold it too.
+ */
+const flushClear = async ($: EngineInterface, st: State) => {
+  const a = st.armed;
+  if (a === undefined) return;
+  if (a.isCancelled) {
+    st.armed = undefined;
+    return;
+  }
+  if (!a.isReady || st.isRunning) return;
+  const isCurrent = async () => a.gen === st.generation && (await $.session.id()) === a.sessionId;
+  const run = st.run;
+  if (!run?.ledger || !(await isCurrent()) || !(await resolveEnabled($)).isEnabled) {
+    if (st.armed === a) st.armed = undefined;
+    return;
+  }
+  try {
+    // a child's result is still due: the next turn end tries again
+    if ((await $.agent.list()).some((x) => LIVE.has(x.status))) return;
+  } catch {
+    return;
+  }
+  const facts = { skill: run.skill, plan: run.plan, ledger: run.ledger };
+  let skip: string | undefined;
+  try {
+    skip = (await $.session.compact({ instructions: clearInstructions(facts, a.task, a.isFinal) })).skip;
+  } catch {
+    // a turn is running: the next turn end tries again
+    return;
+  }
+  if (st.armed === a) st.armed = undefined;
+  if (skip !== undefined) {
+    $.ui.toast(`breadcrumbs: context kept (${skip})`);
+    return;
+  }
+  // the person typed while the context was being cleared, or the session moved on
+  if (a.isCancelled || !(await isCurrent())) return;
+  if (st.continuations >= MAX_CONTINUATIONS) {
+    $.ui.toast(`breadcrumbs: ${MAX_CONTINUATIONS} continuations in a row, stopped; send a prompt to go on`);
+    return;
+  }
+  st.continuations++;
+  // not awaited: the queue must not wait on the turn this starts
+  $.prompt.submit({ text: continuationPrompt(facts, a.task, a.isFinal) }).catch((err: unknown) => {
+    $.ui.toast(`breadcrumbs: could not continue (${err instanceof Error ? err.message : String(err)})`);
+  });
 };
 
 export const register: Register = (on) => {
@@ -254,7 +342,10 @@ export const register: Register = (on) => {
     if (e.command !== undefined && PLAN_SKILLS.has(e.command.name)) {
       st.run = { skill: e.command.name, done: new Set() };
     }
-    if (e.command === undefined && (kind === "composer" || kind === "bridge")) st.continuations = 0;
+    if (e.command === undefined && (kind === "composer" || kind === "bridge")) {
+      st.continuations = 0;
+      if (st.armed) st.armed.isCancelled = true;
+    }
     return next(e);
   });
 
@@ -267,9 +358,13 @@ export const register: Register = (on) => {
     if (e.tool === "Skill" && PLAN_SKILLS.has(e.skill)) st.run = { skill: e.skill, done: new Set() };
     const result = await next(e);
     if (!st.run || result.deny !== undefined || !st.isInteractive) return result;
-    if (!(await resolveEnabled($)).isEnabled) return result;
-    const note = await onLedgerCall($, st, callText(e, result));
-    return note ? { ...result, context: [...(result.context ?? []), note] } : result;
+    try {
+      if (!(await resolveEnabled($)).isEnabled) return result;
+      const note = await onLedgerCall($, st, callText(e, result));
+      return note ? { ...result, context: [...(result.context ?? []), note] } : result;
+    } catch {
+      return result;
+    }
   });
 
   on("turn.start", async (_, e, next) => {
@@ -280,9 +375,31 @@ export const register: Register = (on) => {
     return next(e);
   });
 
-  on("turn.complete", async (_, e, next) => {
+  on("turn.complete", async ($, e, next) => {
     const result = await next(e);
-    if (e.agentId === undefined) st.isRunning = false;
+    if (e.agentId !== undefined) return result;
+    st.isRunning = false;
+    const a = st.armed;
+    if (a && !a.isReady && a.turnId === e.turnId) {
+      if (e.reason === "answer" && !a.isCancelled) a.isReady = true;
+      else st.armed = undefined;
+    } else if (a?.isReady && e.reason === "aborted") {
+      st.armed = undefined;
+    }
+    // the skill deletes its workspace after the final review: the plan run is over
+    if (st.run?.ledger) {
+      let isGone = false;
+      try {
+        isGone = !(await $.fs.exists(st.run.ledger));
+      } catch {
+        // unreadable is not gone
+      }
+      if (isGone) {
+        st.run = undefined;
+        st.armed = undefined;
+      }
+    }
+    if (st.armed?.isReady) void enqueue(st, () => flushClear($, st));
     return result;
   });
 
@@ -290,6 +407,8 @@ export const register: Register = (on) => {
     // anything still queued belongs to the conversation that is ending
     st.generation++;
     st.continuations = 0;
+    st.run = undefined;
+    st.armed = undefined;
     return next(e);
   });
 };

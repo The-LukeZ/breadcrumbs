@@ -1,10 +1,12 @@
 import { expect, mock, test } from "claude-code/testing";
-import type { On } from "claude-code";
-import type { Engine } from "claude-code/testing";
+import type { AgentInfo, On } from "claude-code";
+import type { Engine, MockClock } from "claude-code/testing";
 import {
   THRESHOLD,
   callText,
+  clearInstructions,
   completedIn,
+  continuationPrompt,
   endTurnNote,
   lastTask,
   ledgerHas,
@@ -28,6 +30,12 @@ type World = {
   workspace?: string;
   /** How process.run behaves: exits 1 for `sdd-workspace`, or rejects. */
   run?: "fail" | "ok" | "reject";
+  /** What compaction does: succeeds, is vetoed by another hook, or throws. */
+  compact?: "ok" | "skip" | "reject";
+  /** The listed subagents, read at every call. */
+  agents?: AgentInfo[];
+  /** `$.session.usage()` throws. */
+  usage?: "throw";
 };
 
 /** The engine beneath the plugin: files in memory, recorded calls. */
@@ -38,6 +46,7 @@ const world = (on: On, opts: World = {}) => {
   const runs: (readonly string[])[] = [];
   /** What the base Bash call prints. */
   const out = { text: "" };
+  const toasts: string[] = [];
 
   on("session.root", () => ({ value: ROOT }));
   on("session.id", () => ({ value: SID }));
@@ -56,6 +65,8 @@ const world = (on: On, opts: World = {}) => {
   });
   on("session.compact", (_, e) => {
     compactions.push(e.instructions);
+    if (opts.compact === "skip") return { skip: "another plugin said no" } as never;
+    if (opts.compact === "reject") throw new Error("a turn is running");
     return { messages: [{ role: "user", text: "core summary", toolUses: [] }] };
   });
   on("turn.start", (_, e) => ({ turnId: e.turnId }));
@@ -64,16 +75,19 @@ const world = (on: On, opts: World = {}) => {
   on("session.end", (_, e) => ({ sessionId: e.sessionId }));
   on("command.register", () => ({ value: undefined }) as never);
   on("ui.status", () => ({ value: undefined }));
-  on("ui.toast", () => ({ value: undefined }));
+  on("ui.toast", (_, e) => {
+    toasts.push(e.text);
+    return { value: undefined };
+  });
+  on("agent.list", () => ({ value: opts.agents ?? [] }));
   // every other tool answers plainly
   on("tool.call", () => ({ result: {}, text: out.text }) as never);
-  on(
-    "session.usage",
-    () =>
-      ({
-        value: { startedAt: 0, context: { tokens: opts.tokens ?? 150_000, window: 200_000 }, rateLimits: [] },
-      }) as never,
-  );
+  on("session.usage", () => {
+    if (opts.usage === "throw") throw new Error("no usage");
+    return {
+      value: { startedAt: 0, context: { tokens: opts.tokens ?? 150_000, window: 200_000 }, rateLimits: [] },
+    } as never;
+  });
   on("process.run", (_, e) => {
     runs.push(e.argv);
     if (opts.run === "reject") throw new Error("spawn failed");
@@ -90,7 +104,7 @@ const world = (on: On, opts: World = {}) => {
     return { text: e.text };
   });
 
-  return { files, compactions, submits, runs, out };
+  return { files, compactions, submits, runs, out, toasts };
 };
 
 const answer = { answer: "ok", durationMs: 1, isAborted: false, turnId: "t1", reason: "answer" } as const;
@@ -414,4 +428,258 @@ test("a subagent's ledger line arms nothing", async ($, on) => {
   await $.turn.start({ text: "go", turnId: "t1" });
   expect((await bash($, w, append(1), "", "a1")).context).toBeUndefined();
   expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
+});
+
+// ---- clear, continue and cancel
+
+/** A listed subagent, as `$.agent.list()` gives it. */
+const agent = (status: AgentInfo["status"], id = "agent-1") =>
+  ({ id, type: "Explore", description: "find parser", status }) as AgentInfo;
+const RUN = { skill: SDD, plan: PLAN, ledger: LEDGER };
+const end = (reason: "clear" | "prompt_input_exit" | "resume") =>
+  ({ reason, sessionId: SID, resume: undefined as never }) as const;
+const done = (turnId: string) => ({ ...answer, turnId });
+
+/** Moves the clock until `pred` holds; the detached work runs on its waits. */
+const until = async (clock: MockClock, pred: () => boolean) => {
+  for (let i = 0; i < 50 && !pred(); i++) await clock.advance(1);
+};
+
+/** A turn in which the ledger line for task `n` arms the clear. */
+const armTurn = async ($: Engine, w: { out: { text: string } }, turnId: string, n = 1) => {
+  await $.turn.start({ text: "go", turnId });
+  await bash($, w, append(n));
+};
+
+/** A prompt as the engine raises it: `origin` and `turnId` are the engine's to stamp. */
+const prompt = ($: Engine, text: string, kind: string, turnId?: string) =>
+  $.prompt.submit({ text, origin: { kind }, wait: false, ...(turnId ? { turnId } : {}) } as never);
+
+test("the clear texts follow the brief verbatim", async () => {
+  expect(clearInstructions(RUN, 2, false)).toBe(
+    [
+      "Write the summary as exactly these lines and nothing else:",
+      `Plan run under ${SDD}.`,
+      `Plan: ${PLAN}`,
+      `Ledger: ${LEDGER}`,
+      "Last completed task: Task 2.",
+      "Read the ledger and `git log`, then continue with the next task.",
+    ].join("\n"),
+  );
+  expect(continuationPrompt({ skill: SDD, ledger: LEDGER }, 3, true)).toBe(
+    [
+      `breadcrumbs cleared the context after Task 3. You are still running the plan under ${SDD}; do not invoke the skill again.`,
+      "Plan: see the ledger's first line",
+      `Ledger: ${LEDGER}`,
+      "Read the ledger and `git log`, then run the skill's final review of the whole branch.",
+    ].join("\n"),
+  );
+});
+
+test("the armed turn's end clears to the few lines and continues", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions).toEqual([clearInstructions(RUN, 1, false)]);
+  expect(w.submits).toEqual([continuationPrompt(RUN, 1, false)]);
+});
+
+test("the last task's clear names the final review", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on, {}, "Task 3: complete (x)\n");
+  await plan($, SDD);
+  await armTurn($, w, "t1", 3);
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions[0]).toContain("final review");
+  expect(w.submits[0]).toContain("final review");
+});
+
+test("a relative plan path in the ledger resolves against the root", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  w.files.set(LEDGER, "# SDD ledger \u2014 plan: docs/p.md\nTask 3: complete (x)\n");
+  await plan($, SDD);
+  await armTurn($, w, "t1", 3);
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions[0]).toContain("final review");
+  expect(w.submits[0]).toContain("final review");
+  expect(w.submits[0]).toContain(`Plan: ${PLAN}`);
+});
+
+test("a relative ledger path resolves against the root", async ($, on) => {
+  const w = planWorld(on);
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, 'echo "Task 1: complete (x)" >> .superpowers/sdd/p/progress.md');
+  expect(r.context).toEqual([endTurnNote(1, 150_000)]);
+});
+
+test("a turn end with a live subagent waits; the next one without clears once", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = { agents: [agent("running")] };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  opts.agents = [agent("completed")];
+  await $.turn.start({ text: "result", turnId: "t2" });
+  await $.turn.complete(done("t2"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions).toHaveLength(1);
+  await $.turn.start({ text: "more", turnId: "t3" });
+  await $.turn.complete(done("t3"));
+  await clock.advance(20);
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toHaveLength(1);
+});
+
+test("idle agents do not hold the clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on, { agents: [agent("idle")] });
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions).toHaveLength(1);
+});
+
+test("the person's prompt into the armed turn lifts the denies and drops the clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await prompt($, "wait, use sqlite", "composer", "t1");
+  expect((await $.tool.call({ tool: "Read", file_path: "a.ts" } as never)).deny).toBeUndefined();
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("the person's prompt after the armed turn drops the clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = { agents: [agent("running")] };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  await prompt($, "stop", "bridge");
+  opts.agents = [];
+  await $.turn.start({ text: "stop", turnId: "t2" });
+  await $.turn.complete(done("t2"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("Esc on the armed turn drops the clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete({ ...done("t1"), reason: "aborted", isAborted: true });
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+  await $.turn.start({ text: "again", turnId: "t2" });
+  await $.turn.complete(done("t2"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+});
+
+test("a skipped compaction continues nothing and disarms", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on, { compact: "skip" });
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.compactions.length === 1);
+  await clock.advance(20);
+  expect(w.submits).toEqual([]);
+  expect(w.toasts.at(-1)).toContain("another plugin said no");
+  await $.turn.start({ text: "next", turnId: "t2" });
+  await $.turn.complete(done("t2"));
+  await clock.advance(20);
+  expect(w.compactions).toHaveLength(1);
+});
+
+test("a rejecting compaction keeps the clear for the next turn end", async ($, on) => {
+  const clock = mock.clock(on);
+  const opts: World = { compact: "reject" };
+  const w = planWorld(on, opts);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.turn.complete(done("t1"));
+  await until(clock, () => w.compactions.length === 1);
+  await clock.advance(20);
+  expect(w.submits).toEqual([]);
+  opts.compact = "ok";
+  await $.turn.start({ text: "other", turnId: "t2" });
+  await $.turn.complete(done("t2"));
+  await until(clock, () => w.submits.length === 1);
+  expect(w.compactions).toHaveLength(2);
+});
+
+test("25 continuations in a row stop; the person's prompt resets the count", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  const round = async (i: number) => {
+    w.files.set(LEDGER, HEAD + Array.from({ length: i }, (_, k) => `Task ${k + 1}: complete (x)\n`).join(""));
+    await armTurn($, w, `t${i}`, i);
+    await $.turn.complete(done(`t${i}`));
+    await until(clock, () => w.compactions.length === i);
+    await clock.advance(5);
+  };
+  for (let i = 1; i <= 26; i++) await round(i);
+  expect(w.submits).toHaveLength(25);
+  expect(w.toasts.at(-1)).toContain("25");
+  await prompt($, "go on", "composer");
+  await round(27);
+  expect(w.submits).toHaveLength(26);
+});
+
+test("a session end drops the run and the clear", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  await $.session.end(end("clear"));
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+  await $.turn.start({ text: "go", turnId: "t2" });
+  expect((await bash($, w, append(1))).context).toBeUndefined();
+});
+
+test("a removed ledger ends the plan run", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = planWorld(on);
+  await plan($, SDD);
+  await armTurn($, w, "t1");
+  w.files.delete(LEDGER);
+  await $.turn.complete(done("t1"));
+  await clock.advance(20);
+  expect(w.compactions).toEqual([]);
+  w.files.set(LEDGER, HEAD + "Task 2: complete (x)\n");
+  await $.turn.start({ text: "next", turnId: "t2" });
+  expect((await bash($, w, append(2))).context).toBeUndefined();
+});
+
+test("a failure in ledger detection returns the tool's result unchanged", async ($, on) => {
+  const w = planWorld(on, { usage: "throw" });
+  await plan($, SDD);
+  await $.turn.start({ text: "go", turnId: "t1" });
+  const r = await bash($, w, append(1), "printed");
+  expect(r.deny).toBeUndefined();
+  expect(r.context).toBeUndefined();
 });
