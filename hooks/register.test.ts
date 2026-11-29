@@ -536,6 +536,81 @@ test("a /clear while a continuation is pending submits nothing", async ($, on) =
   expect(w.submits).toEqual([]);
 });
 
+/** A prompt as the engine raises it: `origin` and `turnId` are the engine's to stamp. */
+const prompt = ($: Engine, text: string, kind: string, turnId?: string) =>
+  $.prompt.submit({ text, origin: { kind }, wait: false, ...(turnId ? { turnId } : {}) } as never);
+
+test("a prompt typed into the checkpoint turn stops the clear and the continuation", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await prompt($, "wait, use sqlite", "composer", "t1");
+  await $.turn.complete(answer);
+  await until(clock, () => w.files.has(PROGRESS));
+  await clock.advance(20);
+
+  expect(w.files.get(PROGRESS)).toContain("part · Repo");
+  expect(w.compactions).toEqual([]);
+  expect(w.submits).toEqual([]);
+});
+
+test("a prompt from Remote Control after the checkpoint turn drops the continuation", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await $.turn.complete(answer);
+  await prompt($, "stop there", "bridge");
+  await $.turn.start({ text: "stop there", turnId: "t2" });
+  await clock.advance(20);
+  await $.turn.complete({ ...answer, turnId: "t2" });
+  await clock.advance(20);
+
+  expect(w.submits).toEqual([]);
+});
+
+test("a background notification turn delays the continuation until it ends", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await $.turn.start({ text: "go", turnId: "t1" });
+  await checkpoint($, PART);
+  await $.turn.complete(answer);
+  await prompt($, "shell finished", "task-notification");
+  await $.turn.start({ text: "shell finished", turnId: "t2" });
+  await clock.advance(20);
+  expect(w.submits).toEqual([]);
+
+  await $.turn.complete({ ...answer, turnId: "t2" });
+  await until(clock, () => w.submits.length > 0);
+  await clock.advance(20);
+
+  expect(w.compactions).toHaveLength(1);
+  expect(w.submits).toHaveLength(1);
+});
+
+test("the person's prompt is pinned in later clears and resets the cap", async ($, on) => {
+  const clock = mock.clock(on);
+  const w = world(on);
+
+  await prompt($, "Build the bot", "composer");
+  for (let i = 1; i <= 25; i++) {
+    await checkpointTurn($, `t${i}`);
+    await until(clock, () => w.submits.length === i);
+  }
+  expect(w.compactions[0]).toContain("<original-request>\nBuild the bot\n</original-request>");
+
+  await prompt($, "Now add a /stats command", "composer");
+  await checkpointTurn($, "t26");
+  await until(clock, () => w.submits.length === 26);
+
+  expect(w.submits).toHaveLength(26);
+  expect(w.compactions.at(-1)).toContain("<original-request>\nNow add a /stats command\n</original-request>");
+});
+
 // ---- subagents
 
 test("a subagent's turn goes to its own log, not PROGRESS.md", async ($, on) => {

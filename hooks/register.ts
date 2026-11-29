@@ -30,8 +30,7 @@ const MAX_CONTINUATIONS = 25;
 
 /** The plugin's prompt that starts the next part once the context is cleared. */
 export const continuationPrompt = (next: string) =>
-  `Continue with the next part: ${next}
-The original request and the progress log above are your history. Call Checkpoint when this part is done, with status "done" once the whole original request is finished.`;
+  `Continue with the next part: ${next}\nThe original request and the progress log above are your history. Call Checkpoint when this part is done, with status "done" once the whole original request is finished.`;
 
 /** The tool the model calls at the end of each self-contained part of a request. */
 export const CHECKPOINT = "Checkpoint";
@@ -662,6 +661,22 @@ export const register: Register = (on) => {
       }
     });
     return { result: CHECKPOINT_RESULT } as never;
+  });
+
+  on("prompt.submit", async (_, e, next) => {
+    // the plugin's own continuations never reach this hook: every prompt here is someone else's.
+    // Only the person's own (terminal or Remote Control) stops the loop; notifications only delay it.
+    const kind = e.origin.kind;
+    if (e.command === undefined && (kind === "composer" || kind === "bridge")) {
+      st.request = e.text;
+      st.continuations = 0;
+      if (st.pending !== undefined) {
+        // typed into the running checkpoint turn or after it: their message stays in context
+        st.pending.isCancelled = true;
+        st.pending = undefined;
+      }
+    }
+    return next(e);
   });
 
   on("turn.start", async (_, e, next) => {
