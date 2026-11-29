@@ -1,0 +1,46 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A Claude Code mod (plugin). All logic is in `hooks/register.ts`, loaded via `hooks/hooks.json`. No runtime dependencies; bun and prettier are dev tooling only. `README.md` describes user-facing behaviour in detail and must stay in sync with code changes.
+
+## Commands
+
+```
+bun install
+bun run check        # format:check + validate + test (run before committing)
+bun run test         # claude plugin test . : runs every *.test.ts in a child process of the claude binary
+bun run validate     # claude plugin validate .
+bun run typecheck    # needs .claude-plugin/types/ (gitignored), written by Claude Code on first load of the mod from this folder
+bun run format       # prettier, printWidth 120, LF endings
+claude --plugin-dir .   # run the mod live
+```
+
+`claude plugin test [dir]` has no name filter; it runs every test file under `dir`.
+
+Types (`EngineInterface`, `Register`, `AgentInfo`, `SessionMessage`) come from the `claude-code` module; the test kit (`test`, `expect`, `mock`, `Engine`, `MockClock`) from `claude-code/testing`. Both are provided by the claude binary, not npm.
+
+## Architecture
+
+`register(on)` wires four hooks sharing one `State` object:
+
+- `session.start`: registers the `/breadcrumbs` command, queues `prune` (housekeeping of emptied agent logs, old archives beyond 20, stale resume anchors).
+- `turn.start`: counts main-thread turns (`mainTurns`), so a DONE from an older turn never compacts a newer one.
+- `turn.complete`: main thread queues `record` (fork model with `FORK_PROMPT`, `parseReply`, append to `PROGRESS.md`, on DONE call `$.session.compact` with `clearInstructions`). Subagent turns queue `recordAgent` (no model call; builds entry from transcript via `agentEntry`, writes to `agents/<sessionId>--<agentId>.md`).
+- `session.end`: bumps `generation`, merges all agent logs, archives `PROGRESS.md` only on `clear` / `prompt_input_exit`.
+
+Key invariants:
+
+- All log writes go through `enqueue` (a serial promise queue). Keep it that way.
+- Detached work checks `gen === st.generation` and the session id (`isCurrent`) before writing; work queued before a session end or `/clear` must be dropped.
+- `PROGRESS.md` starts with a `<!-- breadcrumbs session <id> -->` header. `appendToLog` archives any log owned by a different session before writing.
+- Agent logs merge into `PROGRESS.md` only once the agent is not in a `LIVE` status. Merged logs are emptied, not deleted (no shell needed); `prune` deletes empty ones later.
+- Resumed agents: per-agent last-logged message uuid is stored under `seen:<sessionId>` in `$.store`, so only new rows are logged.
+- Enabled setting lives in `$.store`: `enabled:project:<normRoot(root)>` outranks `enabled:global`; default on. `legacyKey` handles old un-normalised keys.
+- Nothing is logged when `isInteractive` is false (`-p`, SDK) or turn reason is not `answer`.
+
+## Tests
+
+`hooks/register.test.ts` builds an in-memory engine with `world(on, opts)` (fake fs, scripted fork reply, store, agent list, process.run behaviour, platform, compact result). Detached work is driven with `until(clock, predicate)`, which advances the mock clock. Paths from the engine are platform-shaped; tests normalise them with `norm`.
