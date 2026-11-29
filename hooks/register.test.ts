@@ -167,3 +167,28 @@ test("callText leaves out the reserved keys and reads the core text", async () =
   const t = callText({ tool: "Bash", tool_use_id: "u", command: "ls" }, { result: {}, text: "out" });
   expect(t).toBe('{"command":"ls"}\nout');
 });
+
+test("ledger paths and task-done calls are found in a serialized call", async () => {
+  const ser = (command: string) => callText({ tool: "Bash", command }, { text: "" });
+  expect(ledgerPathIn(ser("echo x >>/repo/.superpowers/sdd/p/progress.md"))).toBe(
+    "/repo/.superpowers/sdd/p/progress.md",
+  );
+  expect(ledgerPathIn(ser("run --path=/r/.superpowers/sdd/p/progress.md"))).toBe("/r/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn(ser("cat /r/.superpowers/sdd/p/progress.md.bak"))).toBeUndefined();
+  expect(ledgerPathIn(ser("cat /r/.superpowers/sdd/p/progress.mdx"))).toBeUndefined();
+  const spaced = "Add-Content 'C:\\Users\\John Doe\\r\\.superpowers\\sdd\\p\\progress.md' x";
+  expect(ledgerPathIn(ser(spaced))).toBe("C:/Users/John Doe/r/.superpowers/sdd/p/progress.md");
+  expect(ledgerPathIn(spaced)).toBe("C:/Users/John Doe/r/.superpowers/sdd/p/progress.md");
+  expect(taskDoneIn(ser('/s/executing-plans/scripts/task-done "docs/plan.md" 3 abc -- x'))).toEqual({
+    script: "/s/executing-plans/scripts/task-done",
+    plan: "docs/plan.md",
+  });
+  expect(taskDoneIn(ser('"/s/executing-plans/scripts/task-done" "docs/my plan.md" 3'))?.plan).toBe("docs/my plan.md");
+  const win = '& "C:\\s\\executing-plans\\scripts\\task-done" docs\\plan.md 3 abc -- x';
+  expect(taskDoneIn(ser(win))).toEqual({
+    script: "C:\\s\\executing-plans\\scripts\\task-done",
+    plan: "docs\\plan.md",
+  });
+  const found = taskDoneIn(ser(win));
+  expect(workspaceScript(found?.script ?? "")).toBe("C:\\s\\subagent-driven-development/scripts/sdd-workspace");
+});

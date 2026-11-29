@@ -28,13 +28,24 @@ export const completedIn = (text: string): number[] => {
   return found;
 };
 
-/** The first `.superpowers/sdd/<dir>/progress.md` path in the text, with `/` for either slash and quotes dropped. */
-export const ledgerPathIn = (text: string): string | undefined =>
-  text.replace(/\\+/g, "/").match(/(?<=^|[\s"'=>])[^\s"']*\.superpowers\/sdd\/[^/\s"']+\/progress\.md/)?.[0];
+/** Undoes JSON string escaping of backslashes and quotes, so a serialized command reads as typed. */
+const unescapeJson = (text: string) => text.replace(/\\([\\"])/g, "$1");
+
+/** The first `.superpowers/sdd/<dir>/progress.md` path in the text, with `/` for any slash and quotes dropped. A path with spaces needs quotes. */
+export const ledgerPathIn = (text: string): string | undefined => {
+  const t = unescapeJson(text).replace(/\\+/g, "/");
+  const quoted = t.match(
+    /["']((?:(?:[A-Za-z]:\/|\/|~\/|\.\.?\/)[^"']*?)?\.superpowers\/sdd\/[^/"']+\/progress\.md)["']/,
+  );
+  if (quoted) return quoted[1];
+  return t.match(
+    /(?:^|[\s"'=>])((?:(?:[A-Za-z]:\/|\/|~\/|\.\.?\/)[^\s"'<>=]*?)?\.superpowers\/sdd\/[^/\s"']+\/progress\.md)(?![\w.-])/,
+  )?.[1];
+};
 
 /** The script and plan of a `<path>task-done <plan> <N> ...` call, unquoted. */
 export const taskDoneIn = (text: string): { script: string; plan: string } | undefined => {
-  const m = text.match(
+  const m = unescapeJson(text).match(
     /(?:"([^"]*[/\\]task-done)"|'([^']*[/\\]task-done)'|([^\s"']*[/\\]task-done))\s+(?:"([^"]*)"|'([^']*)'|([^\s"']+))/,
   );
   if (!m) return undefined;
